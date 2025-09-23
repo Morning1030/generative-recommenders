@@ -43,15 +43,17 @@ __launch_bounds__(kMaxThreads) void _concat_1d_jagged_jagged_cuda_kernel(
         values_right,
     at::PackedTensorAccessor32<val_t, 1, at::RestrictPtrTraits>
         combined_values) {
-  for (int32_t b = blockIdx.x * blockDim.y + threadIdx.y; b < B;
+  for (auto b = blockIdx.x * blockDim.y + threadIdx.y;
+       b < static_cast<uint32_t>(B);
        b += gridDim.x * blockDim.y) {
     auto left_start = offsets_left[b];
     auto left_len = offsets_left[b + 1] - left_start;
     auto right_start = offsets_right[b];
     auto right_len = offsets_right[b + 1] - right_start;
     auto combined_start = left_start + right_start;
-    for (int32_t i = threadIdx.x; i < left_len + right_len; i += blockDim.x) {
-      if (i < left_len) {
+    for (auto i = threadIdx.x; i < static_cast<uint32_t>(left_len + right_len);
+         i += blockDim.x) {
+      if (i < static_cast<uint32_t>(left_len)) {
         combined_values[combined_start + i] = values_left[left_start + i];
       } else {
         combined_values[combined_start + i] =
@@ -86,8 +88,9 @@ at::Tensor concat_1d_jagged_jagged_cuda(
       fbgemm_gpu::asynchronous_complete_cumsum_gpu(lengths_left.view({-1}));
   const auto offsets_right =
       fbgemm_gpu::asynchronous_complete_cumsum_gpu(lengths_right.view({-1}));
-  uint32_t B_blocks = 32;
-  dim3 threads(32, B_blocks);
+  // Optimized thread block configuration based on benchmark results
+  uint32_t B_blocks = 4;
+  dim3 threads(256, B_blocks);
   auto blocks = div_round_up(B, B_blocks);
   AT_DISPATCH_INTEGRAL_TYPES(
       lengths_left.scalar_type(),
