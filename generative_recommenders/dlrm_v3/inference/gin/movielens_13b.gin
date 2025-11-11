@@ -8,6 +8,7 @@ run.compute_eval = False
 run.find_peak_performance = False
 run.train_split_percentage = 0.75
 run.dev_mode = False
+run.sparse_quant = False
 
 # below will override mlperf rules compliant settings - don't use for official submission
 run.duration = None
