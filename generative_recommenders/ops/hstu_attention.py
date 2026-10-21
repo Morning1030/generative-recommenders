@@ -209,11 +209,13 @@ def hstu_mha(
 
 def delta_hstu_mha(
     max_seq_len: int,
+    max_delta_len: int,
     alpha: float,
     delta_q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
     seq_offsets: torch.Tensor,
+    delta_offsets: torch.Tensor,
     num_targets: Optional[torch.Tensor] = None,
     max_attn_len: int = 0,
     contextual_seq_len: int = 0,
@@ -222,11 +224,11 @@ def delta_hstu_mha(
 ) -> torch.Tensor:
     L, H, D = delta_q.shape
     B = seq_offsets.size(0) - 1
-    DeltaSize = L // B
+    CC_DeltaSize = L // B
     if not is_fx_tracing():
         torch._assert(max_seq_len > 0, "max_seq_len must be larger than 0")
         torch._assert(delta_q.dim() == 3, "delta_q must be 3-D")
-        torch._assert(L % B == 0, "delta_q must be padded")
+        # torch._assert(L % B == 0, "delta_q must be padded")
         torch._assert(k.dim() == 3, "k must be 3-D")
         torch._assert(k.shape[1] == H, "wrong k shape[1]")
         torch._assert(k.shape[2] == D, "wrong k shape[2]")
@@ -236,9 +238,11 @@ def delta_hstu_mha(
         if not is_fx_tracing() and kernel == HammerKernel.TRITON:
             torch._assert(delta_q.is_cuda, "q must be CUDA tensor")
             torch._assert(seq_offsets.is_cuda, "seq_offsets must be CUDA tensor")
+            torch._assert(delta_offsets.is_cuda, "delta_offsets must be CUDA tensor")
             if num_targets is not None:
                 torch._assert(num_targets.is_cuda, "num_targets must be CUDA tensor")
         seq_offsets = seq_offsets.contiguous()
+        delta_offsets = delta_offsets.contiguous()
         delta_q = switch_to_contiguous_if_needed(delta_q)
         k = switch_to_contiguous_if_needed(k)
         v = switch_to_contiguous_if_needed(v)
@@ -246,11 +250,13 @@ def delta_hstu_mha(
     if kernel == HammerKernel.TRITON:
         return triton_cached_hstu_mha(
             N=max_seq_len,
+            max_delta_len=max_delta_len,
             alpha=alpha,
             delta_q=delta_q,
             k=k,
             v=v,
             seq_offsets=seq_offsets,
+            delta_offsets=delta_offsets,
             num_targets=num_targets,
             max_attn_len=max_attn_len,
             contextual_seq_len=contextual_seq_len,
@@ -268,7 +274,7 @@ def delta_hstu_mha(
             # pyrefly: ignore [unexpected-keyword]
             is_delta_q=True,
             # pyrefly: ignore [unexpected-keyword]
-            delta_size=DeltaSize,
+            delta_size=CC_DeltaSize,
         )
     else:
         return pytorch_cached_hstu_mha(

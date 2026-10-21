@@ -139,36 +139,38 @@ def _construct_full_kv(
     k_cache: torch.Tensor,
     v_cache: torch.Tensor,
     max_kv_caching_len: int,
+    max_delta_len: int,
     kv_caching_offsets: torch.Tensor,
+    delta_offsets: torch.Tensor,
 ) -> Tuple[torch.Tensor, torch.Tensor, int, torch.Tensor]:
+    # L is the row of all the requests adding
+    # B is batch size
     L, _ = delta_k.shape
     B = kv_caching_offsets.shape[0] - 1
-    delta_size = L // B
+    # delta_size = L // B
     full_k = concat_2D_jagged(
-        max_seq_len=max_kv_caching_len + delta_size,
+        max_seq_len=max_kv_caching_len + max_delta_len,
         values_left=k_cache,
         values_right=delta_k,
         max_len_left=max_kv_caching_len,
-        max_len_right=delta_size,
+        max_len_right=delta_offsets,
         offsets_left=kv_caching_offsets,
         offsets_right=None,
     )
     full_v = concat_2D_jagged(
-        max_seq_len=max_kv_caching_len + delta_size,
+        max_seq_len=max_kv_caching_len + max_delta_len,
         values_left=v_cache,
         values_right=delta_v,
         max_len_left=max_kv_caching_len,
-        max_len_right=delta_size,
+        max_len_right=delta_offsets,
         offsets_left=kv_caching_offsets,
         offsets_right=None,
     )
-    full_kv_caching_offsets = kv_caching_offsets + delta_size * torch.arange(
-        B + 1, device=delta_k.device
-    )
+    full_kv_caching_offsets = kv_caching_offsets + delta_offsets
     return (
         full_k,
         full_v,
-        max_kv_caching_len + delta_size,
+        max_kv_caching_len + max_delta_len,
         full_kv_caching_offsets,
     )
 
@@ -279,6 +281,8 @@ class STULayer(STU):
         self,
         delta_k: torch.Tensor,
         delta_v: torch.Tensor,
+        max_delta_len: int,
+        delta_offsets: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor, int, torch.Tensor]:
         return _construct_full_kv(
             delta_k=delta_k,
@@ -286,8 +290,10 @@ class STULayer(STU):
             k_cache=fx_unwrap_optional_tensor(self.k_cache),
             v_cache=fx_unwrap_optional_tensor(self.v_cache),
             max_kv_caching_len=self.max_kv_caching_len,
+            max_delta_len=max_delta_len,
             # pyrefly: ignore [bad-argument-type]
             kv_caching_offsets=self.kv_caching_offsets,
+            delta_offsets=delta_offsets
         )
 
     def forward(
@@ -360,7 +366,9 @@ class STULayer(STU):
         delta_x: torch.Tensor,
         num_targets: torch.Tensor,
         max_kv_caching_len: int = 0,
+        max_delta_len: int = 0,
         kv_caching_lengths: Optional[torch.Tensor] = None,
+        delta_offsets: Optional[torch.Tensor] = None
     ) -> torch.Tensor:
         with record_function("## stu_compute_uqvk ##"):
             delta_u, delta_q, delta_k, delta_v = hstu_compute_uqvk(
@@ -378,6 +386,8 @@ class STULayer(STU):
         k, v, max_seq_len, seq_offsets = self.construct_full_kv(
             delta_k=delta_k.flatten(1, 2),
             delta_v=delta_v.flatten(1, 2),
+            max_delta_len=max_delta_len,
+            delta_offsets=delta_offsets
         )
         self.update_kv_cache(
             max_seq_len=max_seq_len,
@@ -392,11 +402,13 @@ class STULayer(STU):
         with record_function("## delta_hstu_mha ##"):
             delta_attn_output = delta_hstu_mha(
                 max_seq_len=max_seq_len,
+                max_delta_len=max_delta_len,
                 alpha=self._attn_alpha,
                 delta_q=delta_q,
                 k=k,
                 v=v,
                 seq_offsets=seq_offsets,
+                delta_offsets=delta_offsets,
                 num_targets=num_targets if self._target_aware else None,
                 max_attn_len=self._max_attn_len,
                 contextual_seq_len=self._contextual_seq_len,

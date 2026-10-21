@@ -20,7 +20,7 @@ import logging
 from typing import Dict, Optional, Tuple
 
 import torch
-from generative_recommenders.common import fx_unwrap_optional_tensor, HammerModule
+from generative_recommenders.common import fx_unwrap_optional_tensor, HammerModule, HammerKernel
 from generative_recommenders.modules.positional_encoder import HSTUPositionalEncoder
 from generative_recommenders.modules.postprocessors import (
     L2NormPostprocessor,
@@ -78,6 +78,7 @@ class HSTUTransducer(HammerModule):
         self._input_dropout_ratio: float = input_dropout_ratio
         self._return_full_embeddings: bool = return_full_embeddings
         self._listwise_training: bool = listwise and self.is_train
+        self._cache_lengths: Optional[torch.Tensor] = None
 
         for name, m in self.named_modules():
             if "_stu_module" in name:
@@ -328,3 +329,170 @@ class HSTUTransducer(HammerModule):
             encoded_candidate_embeddings,
             encoded_embeddings,
         )
+    def forward_with_cache(
+            self,
+            max_uih_len: int,
+            max_targets: int,
+            total_uih_len: int,
+            total_targets: int,
+            seq_lengths: torch.Tensor,
+            seq_embeddings: torch.Tensor,
+            seq_timestamps: torch.Tensor,
+            num_targets: torch.Tensor,
+            seq_payloads: Dict[str, torch.Tensor],
+        ) -> Tuple[
+            torch.Tensor,
+            Optional[torch.Tensor],
+        ]:
+        if self._cache_lengths is not None:
+            return self.cached_forward(
+                max_uih_len=max_uih_len,
+                max_targets=max_targets,
+                total_uih_len=total_uih_len,
+                total_targets=total_targets,
+                seq_lengths=seq_lengths,
+                seq_embeddings=seq_embeddings,
+                seq_timestamps=seq_timestamps,
+                num_targets=num_targets,
+                seq_payloads=seq_payloads,
+            )
+
+        (
+            max_seq_len,
+            total_uih_len,
+            total_targets,
+            seq_lengths,
+            seq_offsets,
+            seq_timestamps,
+            seq_embeddings,
+            num_targets,
+            seq_payloads,
+        ) = self._preprocess(
+            max_uih_len=max_uih_len,
+            max_targets=max_targets,
+            total_uih_len=total_uih_len,
+            total_targets=total_targets,
+            seq_lengths=seq_lengths,
+            seq_timestamps=seq_timestamps,
+            seq_embeddings=seq_embeddings,
+            num_targets=num_targets,
+            seq_payloads=seq_payloads,
+        )
+
+        cache_lengths = seq_lengths - num_targets      # contextual + UIH，不含候選
+
+        encoded_embeddings = self._stu_module(
+            max_seq_len=max_seq_len,
+            x=seq_embeddings,
+            x_lengths=seq_lengths,
+            x_offsets=seq_offsets,
+            num_targets=num_targets,
+            max_kv_caching_len=max_seq_len - max_targets,
+            kv_caching_lengths=cache_lengths,
+        )
+        self._cache_lengths = cache_lengths
+
+        # 輸出是完整序列，後處理和原本 forward 完全相同
+        encoded_embeddings, encoded_candidate_embeddings = self._postprocess(
+            max_seq_len=max_seq_len,
+            max_uih_len=max_uih_len,
+            max_targets=max_targets,
+            total_uih_len=total_uih_len,
+            total_targets=total_targets,
+            seq_lengths=seq_lengths,
+            seq_embeddings=encoded_embeddings,
+            seq_timestamps=seq_timestamps,
+            num_targets=num_targets,
+            seq_payloads=seq_payloads,
+        )
+        return encoded_candidate_embeddings, encoded_embeddings
+    
+    def cached_forward(
+        self,
+        max_uih_len: int,
+        max_targets: int,
+        total_uih_len: int,
+        total_targets: int,
+        seq_lengths: torch.Tensor,
+        seq_embeddings: torch.Tensor,
+        seq_timestamps: torch.Tensor,
+        num_targets: torch.Tensor,
+        seq_payloads: Dict[str, torch.Tensor],
+    ) -> Tuple[
+        torch.Tensor,
+        Optional[torch.Tensor],
+    ]:
+        assert self._cache_lengths is not None
+        (
+            max_seq_len,
+            total_uih_len,
+            total_targets,
+            seq_lengths,
+            seq_offsets,
+            seq_timestamps,
+            seq_embeddings,
+            num_targets,
+            seq_payloads,
+        ) = self._preprocess(
+            max_uih_len=max_uih_len,
+            max_targets=max_targets,
+            total_uih_len=total_uih_len,
+            total_targets=total_targets,
+            seq_lengths=seq_lengths,
+            seq_timestamps=seq_timestamps,
+            seq_embeddings=seq_embeddings,
+            num_targets=num_targets,
+            seq_payloads=seq_payloads,
+        )
+
+        prime_offsets = torch.ops.fbgemm.asynchronous_complete_cumsum(self._cache_lengths)
+        delta_offsets = seq_offsets - prime_offsets            # 每個 user 的 delta = 新增 UIH + 候選
+        _, delta_x = split_2D_jagged(
+                    max_seq_len=max_seq_len,
+                    values=seq_embeddings,
+                    max_len_left=None,
+                    max_len_right=None,
+                    offsets_left=prime_offsets,
+                    offsets_right=delta_offsets,
+                    kernel=HammerKernel.TRITON,
+                )
+        
+        encoded_embeddings = self._stu_module.cached_forward(
+            delta_x=delta_x,
+            num_targets=num_targets,
+            max_kv_caching_len=max_seq_len - max_targets,
+            max_delta_len=max_uih_len + max_targets,
+            kv_caching_lengths=seq_lengths - num_targets,
+            delta_offsets=delta_offsets
+        )
+        self._cache_lengths = seq_lengths - num_targets
+
+        _, delta_timestamps = split_2D_jagged(
+            max_seq_len=max_seq_len,
+            values=seq_timestamps.unsqueeze(-1),
+            max_len_left=None,
+            max_len_right=None,
+            offsets_left=prime_offsets,
+            offsets_right=delta_offsets,
+            kernel=HammerKernel.TRITON,
+        )
+        delta_timestamps = delta_timestamps.squeeze(-1)
+        delta_total_uih_len = encoded_embeddings.shape[0] - total_targets
+
+        encoded_embeddings, encoded_candidate_embeddings = self._postprocess(
+            max_seq_len=max_seq_len,
+            max_uih_len=max_uih_len,
+            max_targets=max_targets,
+            total_uih_len=delta_total_uih_len,
+            total_targets=total_targets,
+            seq_lengths=delta_offsets[1:] - delta_offsets[:-1],
+            seq_embeddings=encoded_embeddings,
+            seq_timestamps=delta_timestamps,
+            num_targets=num_targets,
+            seq_payloads=seq_payloads,
+        )
+
+        return (
+            encoded_candidate_embeddings,
+            encoded_embeddings,
+        )            

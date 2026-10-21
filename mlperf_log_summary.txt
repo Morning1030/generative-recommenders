@@ -4,7 +4,7 @@ MLPerf Results Summary
 SUT name : PySUT
 Scenario : Server
 Mode     : PerformanceOnly
-Completed samples per second    : 77.63
+Completed samples per second    : 87.03
 Result is : INVALID
   Performance constraints satisfied : NO
   Min duration satisfied : NO
@@ -23,22 +23,22 @@ Early Stopping Result:
 ================================================
 Additional Stats
 ================================================
-Scheduled samples per second : 1012.04
-Min latency (ns)                : 2010563920
-Max latency (ns)                : 238355432624
-Mean latency (ns)               : 122543535823
-50.00 percentile latency (ns)   : 118325808872
-90.00 percentile latency (ns)   : 215959043191
-95.00 percentile latency (ns)   : 226301515182
-97.00 percentile latency (ns)   : 230753073982
-99.00 percentile latency (ns)   : 236593467490
-99.90 percentile latency (ns)   : 238160380649
+Scheduled samples per second : 96.14
+Min latency (ns)                : 137123387
+Max latency (ns)                : 21984007499
+Mean latency (ns)               : 11483888768
+50.00 percentile latency (ns)   : 12400669299
+90.00 percentile latency (ns)   : 17337205590
+95.00 percentile latency (ns)   : 19589948655
+97.00 percentile latency (ns)   : 20304695428
+99.00 percentile latency (ns)   : 21185050816
+99.90 percentile latency (ns)   : 21856622963
 
 ================================================
 Test Parameters Used
 ================================================
 samples_per_query : 1
-target_qps : 1000
+target_qps : 95
 target_latency (ns): 80000000
 max_async_queries : 0
 min_duration (ms): 600000

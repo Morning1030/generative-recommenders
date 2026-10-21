@@ -97,6 +97,7 @@ class DlrmHSTUConfig:
     action_embedding_init_std: float = 0.1
     enable_postprocessor: bool = True
     use_layer_norm_postprocessor: bool = False
+    enable_kv_cache: bool = False
 
 
 def _get_supervision_labels_and_weights(
@@ -126,6 +127,7 @@ class DlrmHSTU(HammerModule):
         is_inference: bool,
         is_dense: bool = False,
         bf16_training: bool = True,
+        enable_kv_cache: bool = True
     ) -> None:
         super().__init__(is_inference=is_inference)
         logger.info(f"Initialize HSTU module with configs {hstu_configs}")
@@ -241,8 +243,35 @@ class DlrmHSTU(HammerModule):
             ],
             is_inference=is_inference,
         )
+
+        # construct HSTU kv cache
+        stu_module_kv: STU = STUStack(
+            stu_list=[
+                STULayer(
+                    config=STULayerConfig(
+                        embedding_dim=hstu_configs.hstu_transducer_embedding_dim,
+                        num_heads=hstu_configs.hstu_num_heads,
+                        hidden_dim=hstu_configs.hstu_attn_linear_dim,
+                        attention_dim=hstu_configs.hstu_attn_qk_dim,
+                        output_dropout_ratio=0.0,
+                        causal=True,
+                        target_aware=True,
+                        max_attn_len=None,
+                        attn_alpha=None,
+                        use_group_norm=False,
+                        recompute_normed_x=False,
+                        recompute_uvqk=False,
+                        recompute_y=False,
+                        sort_by_length=True,
+                        contextual_seq_len=10,
+                                    ),
+                )
+                for _ in range(hstu_configs.hstu_attn_num_layers)
+            ],
+            is_inference=is_inference
+        )
         self._hstu_transducer: HSTUTransducer = HSTUTransducer(
-            stu_module=stu_module,
+            stu_module=stu_module_kv,
             input_preprocessor=preprocessor,
             output_postprocessor=postprocessor,
             input_dropout_ratio=hstu_configs.hstu_input_dropout_ratio,
@@ -375,7 +404,12 @@ class DlrmHSTU(HammerModule):
                 dtype=torch.bfloat16,
                 enabled=(not self.is_inference) and self._bf16_training,
             ):
-                candidates_user_embeddings, _ = self._hstu_transducer(
+                transducer_fn = (
+                    self._hstu_transducer.forward_with_cache
+                    if self._use_kv_cache
+                    else self._hstu_transducer
+                )
+                candidates_user_embeddings, _ = transducer_fn(
                     max_uih_len=max_uih_len,
                     max_targets=max_candidates,
                     total_uih_len=source_timestamps.numel() - total_targets,

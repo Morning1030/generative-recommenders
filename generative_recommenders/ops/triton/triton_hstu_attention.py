@@ -472,6 +472,7 @@ def _hstu_attn_fwd_compute(  # noqa C901
     DimV,
     workspace_ptr,
     seq_offsets,
+    delta_offsets,
     num_targets,
     Out,
     stride_qm,
@@ -509,8 +510,10 @@ def _hstu_attn_fwd_compute(  # noqa C901
     seq_len = (seq_end - seq_start).to(tl.int32)
 
     if IS_DELTA_Q:
+        delta_start = tl.load(delta_offsets + off_z).to(tl.int64)
+        delta_len = (tl.load(delta_offsets + off_z + 1) - delta_start).to(tl.int32)
         start_m_delta = pid * BLOCK_M
-        start_m = (start_m_delta + seq_len - DeltaSize).to(tl.int32)
+        start_m = (start_m_delta + seq_len - delta_len).to(tl.int32)
     else:
         start_m_delta = 0
         start_m = pid * BLOCK_M
@@ -529,8 +532,8 @@ def _hstu_attn_fwd_compute(  # noqa C901
         if not ENABLE_TMA:
             if IS_DELTA_Q:
                 Q_block_ptr = tl.make_block_ptr(
-                    base=Q + off_h * stride_qh + off_z * DeltaSize * stride_qm,
-                    shape=(DeltaSize, BLOCK_D_Q),
+                    base=Q + off_h * stride_qh + delta_start * stride_qm,
+                    shape=(delta_len, BLOCK_D_Q),
                     strides=(stride_qm, 1),
                     offsets=(start_m_delta, 0),
                     block_shape=(BLOCK_M, BLOCK_D_Q),
@@ -567,7 +570,7 @@ def _hstu_attn_fwd_compute(  # noqa C901
             if IS_DELTA_Q:
                 q = Q.load(
                     [
-                        (off_z * DeltaSize + start_m_delta).to(tl.int32),
+                        (delta_start + start_m_delta).to(tl.int32),
                         (off_h * stride_qh).to(tl.int32),
                     ]
                 )
@@ -691,9 +694,9 @@ def _hstu_attn_fwd_compute(  # noqa C901
             start_m_delta = pid * BLOCK_M
             offs_m_delta = start_m_delta + tl.arange(0, BLOCK_M)
             offs_v_d = tl.arange(0, BLOCK_D_V)
-            off_o = Out + off_z * DeltaSize * stride_om + off_h * stride_oh
+            off_o = Out + delta_start * stride_om + off_h * stride_oh
             out_ptrs = off_o + offs_m_delta[:, None] * stride_om + offs_v_d[None, :]
-            tl.store(out_ptrs, acc, mask=(offs_m_delta < DeltaSize)[:, None])
+            tl.store(out_ptrs, acc, mask=(offs_m_delta < delta_len)[:, None])
         else:
             # rematerialize offsets to save registers
             start_m = pid * BLOCK_M
@@ -1661,6 +1664,7 @@ def _hstu_attn_fwd(  # noqa C901
     workspace_ptr,
     sort_by_length_indices,
     seq_offsets,
+    delta_offsets,
     num_targets,
     Out,
     stride_qm,
@@ -1752,6 +1756,7 @@ def _hstu_attn_fwd(  # noqa C901
             DimV=DimV,
             workspace_ptr=workspace_ptr,
             seq_offsets=seq_offsets,
+            delta_offsets=delta_offsets,
             num_targets=num_targets,
             Out=Out,
             stride_qm=stride_qm,
@@ -3126,11 +3131,13 @@ def triton_hstu_mha(
 @torch.fx.wrap
 def triton_cached_hstu_mha(
     N: int,
+    max_delta_len: int,
     alpha: float,
     delta_q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
     seq_offsets: torch.Tensor,
+    delta_offsets: torch.Tensor,
     num_targets: Optional[torch.Tensor] = None,
     max_attn_len: int = 0,
     contextual_seq_len: int = 0,
@@ -3139,7 +3146,7 @@ def triton_cached_hstu_mha(
     Z = seq_offsets.size(0) - 1
     AUTOTUNE_Z = prev_power_of_2(Z)
     DELTA_L, H, DimQ = delta_q.shape
-    DeltaSize = DELTA_L // Z
+    # DeltaSize = DELTA_L // Z
     L, _, DimV = v.shape
     out = torch.empty((DELTA_L, H, DimV), dtype=delta_q.dtype, device=delta_q.device)
 
@@ -3175,8 +3182,12 @@ def triton_cached_hstu_mha(
 
     # pyre-ignore [6]
     triton.set_allocator(alloc_fn)
+    # grid = lambda meta: (  # noqa E731
+    #     triton.cdiv(DeltaSize, meta["BLOCK_M"]),
+    #     Z * H,
+    # )
     grid = lambda meta: (  # noqa E731
-        triton.cdiv(DeltaSize, meta["BLOCK_M"]),
+        triton.cdiv(max_delta_len, meta["BLOCK_M"]),
         Z * H,
     )
 
@@ -3189,6 +3200,7 @@ def triton_cached_hstu_mha(
         workspace_ptr=None,
         sort_by_length_indices=None,
         seq_offsets=seq_offsets,
+        delta_offsets=delta_offsets,
         num_targets=num_targets,
         Out=out,
         stride_qm=delta_q.stride(0),
@@ -3209,7 +3221,7 @@ def triton_cached_hstu_mha(
         AUTOTUNE_MAX_SEQ_LEN=autotune_max_seq_len(N),
         DimQ=DimQ,
         DimV=DimV,
-        DeltaSize=DeltaSize,
+        DeltaSize=0,
         HAS_MULTIPLE_TARGETS=num_targets is not None,
         IS_DELTA_Q=True,
         ALLOW_TF32=torch.backends.cuda.matmul.allow_tf32,
