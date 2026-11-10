@@ -16,6 +16,7 @@
 
 # pyre-strict
 import abc
+import nvtx
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
 
@@ -301,29 +302,34 @@ class STULayer(STU):
         kv_caching_lengths: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         with record_function("## stu_preprocess_and_attention ##"):
-            u, attn_output, k, v = hstu_preprocess_and_attention(
-                x=x,
-                norm_weight=self._input_norm_weight.to(x.dtype),
-                norm_bias=self._input_norm_bias.to(x.dtype),
-                norm_eps=1e-6,
-                num_heads=self._num_heads,
-                attn_dim=self._attention_dim,
-                hidden_dim=self._hidden_dim,
-                uvqk_weight=self._uvqk_weight.to(x.dtype),
-                uvqk_bias=self._uvqk_beta.to(x.dtype),
-                max_seq_len=max_seq_len,
-                seq_offsets=x_offsets,
-                attn_alpha=self._attn_alpha,
-                causal=self._causal,
-                num_targets=num_targets if self._target_aware else None,
-                max_attn_len=self._max_attn_len,
-                contextual_seq_len=self._contextual_seq_len,
-                recompute_uvqk_in_backward=self._recompute_uvqk,
-                recompute_normed_x_in_backward=self._recompute_normed_x,
-                sort_by_length=self._sort_by_length,
-                prefill=kv_caching_lengths is not None,
-                kernel=self.hammer_kernel(),
-            )
+            # print("ENTER hstu preprocess and attention", flush=True)
+            torch.cuda.nvtx.range_push("hstu preprocess and attention")
+            try:
+                u, attn_output, k, v = hstu_preprocess_and_attention(
+                    x=x,
+                    norm_weight=self._input_norm_weight.to(x.dtype),
+                    norm_bias=self._input_norm_bias.to(x.dtype),
+                    norm_eps=1e-6,
+                    num_heads=self._num_heads,
+                    attn_dim=self._attention_dim,
+                    hidden_dim=self._hidden_dim,
+                    uvqk_weight=self._uvqk_weight.to(x.dtype),
+                    uvqk_bias=self._uvqk_beta.to(x.dtype),
+                    max_seq_len=max_seq_len,
+                    seq_offsets=x_offsets,
+                    attn_alpha=self._attn_alpha,
+                    causal=self._causal,
+                    num_targets=num_targets if self._target_aware else None,
+                    max_attn_len=self._max_attn_len,
+                    contextual_seq_len=self._contextual_seq_len,
+                    recompute_uvqk_in_backward=self._recompute_uvqk,
+                    recompute_normed_x_in_backward=self._recompute_normed_x,
+                    sort_by_length=self._sort_by_length,
+                    prefill=kv_caching_lengths is not None,
+                    kernel=self.hammer_kernel(),
+                )
+            finally:
+                torch.cuda.nvtx.range_pop()
 
         self.update_kv_cache(
             max_seq_len=max_seq_len,
@@ -335,25 +341,29 @@ class STULayer(STU):
         )
 
         with record_function("## stu_compute_output ##"):
-            return hstu_compute_output(
-                attn=attn_output,
-                u=u,
-                x=x,
-                norm_weight=self._output_norm_weight.to(x.dtype),
-                norm_bias=self._output_norm_bias.to(x.dtype),
-                norm_eps=1e-6,
-                dropout_ratio=self._output_dropout_ratio,
-                output_weight=self._output_weight.to(x.dtype),
-                group_norm=self._use_group_norm,
-                num_heads=self._num_heads,
-                linear_dim=self._hidden_dim,
-                concat_u=True,
-                concat_x=True,
-                mul_u_activation_type="none",
-                training=self.training,
-                kernel=self.hammer_kernel(),
-                recompute_y_in_backward=self._recompute_y,
-            )
+            torch.cuda.nvtx.range_push("hstu compute output")
+            try:
+                return hstu_compute_output(
+                    attn=attn_output,
+                    u=u,
+                    x=x,
+                    norm_weight=self._output_norm_weight.to(x.dtype),
+                    norm_bias=self._output_norm_bias.to(x.dtype),
+                    norm_eps=1e-6,
+                    dropout_ratio=self._output_dropout_ratio,
+                    output_weight=self._output_weight.to(x.dtype),
+                    group_norm=self._use_group_norm,
+                    num_heads=self._num_heads,
+                    linear_dim=self._hidden_dim,
+                    concat_u=True,
+                    concat_x=True,
+                    mul_u_activation_type="none",
+                    training=self.training,
+                    kernel=self.hammer_kernel(),
+                    recompute_y_in_backward=self._recompute_y,
+                )
+            finally:
+                torch.cuda.nvtx.range_pop()
 
     def cached_forward(
         self,

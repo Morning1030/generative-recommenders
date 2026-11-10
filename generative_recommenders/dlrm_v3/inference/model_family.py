@@ -731,12 +731,12 @@ class ModelFamilyDenseSingleWorker:
                 )
             finally:
                 torch.cuda.nvtx.range_pop()
-            assert mt_target_preds is not None
+            # assert mt_target_preds is not None
             torch.cuda.nvtx.range_push("Wait GPU")
             try:
-                torch.cuda.current_stream().synchronize()   # 只是把原本藏在 .to("cpu") 裡的等待拆出來
+              torch.cuda.current_stream().synchronize()
             finally:
-                torch.cuda.nvtx.range_pop()
+              torch.cuda.nvtx.range_pop()
             torch.cuda.nvtx.range_push("D2H Transfer")
             try:
                 mt_target_preds = mt_target_preds.detach().to(device="cpu")

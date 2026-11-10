@@ -1,4 +1,4 @@
-run.model_path = "/home/imorning1030/dlrmv3_reduced_checkpoint"
+run.model_path = "/home/imorning1030/dlrmv3_reduced_checkpoint_50M"
 run.scenario_name = "Server"
 run.batchsize = 10
 run.output_trace = False
@@ -7,9 +7,9 @@ run.compute_eval = False
 run.find_peak_performance = False
 run.sparse_quant = False
 run.numpy_rand_seed = 123
-run.dataset_path_prefix = "/home/imorning1030/dlrmv3_reduced_dataset"
+run.dataset_path_prefix = "/home/imorning1030/dlrmv3_reduced_dataset_50M"
 run.dataset_percentage = 0.001
 run.warmup_ratio = 0.3
-run.num_queries = 20000
+run.num_queries = 2000
 # Needs to be tuned for different implementations to balance latency and throughput
-run.target_qps = 95
+run.target_qps = 250

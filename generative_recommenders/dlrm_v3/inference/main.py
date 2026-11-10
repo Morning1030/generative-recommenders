@@ -367,8 +367,8 @@ def add_results(
     final_results["count"] = total_batches
 
     # pyrefly: ignore [bad-assignment]
-    for i, timing in enumerate(result_timing):
-        logger.warning(f"timing of {i}: {timing}")
+    # for i, timing in enumerate(result_timing):
+    #     logger.warning(f"timing of {i}: {timing}")
 
     logger.warning(
         "{} qps={:.2f}, avg_query_time={:.4f}, time={:.3f}, queries={}, tiles={}".format(
