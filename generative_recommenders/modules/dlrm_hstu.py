@@ -42,7 +42,7 @@ from generative_recommenders.modules.postprocessors import (
     TimestampLayerNormPostprocessor,
 )
 from generative_recommenders.modules.preprocessors import ContextualPreprocessor
-from generative_recommenders.modules.stu import STU, STULayer, STULayerConfig, STUStack
+from generative_recommenders.modules.stu import KVCache, STU, STULayer, STULayerConfig, STUStack
 from generative_recommenders.ops.jagged_tensors import concat_2D_jagged
 from generative_recommenders.ops.layer_norm import LayerNorm, SwishLayerNorm
 from torch.autograd.profiler import record_function
@@ -97,7 +97,7 @@ class DlrmHSTUConfig:
     action_embedding_init_std: float = 0.1
     enable_postprocessor: bool = True
     use_layer_norm_postprocessor: bool = False
-    enable_kv_cache: bool = False
+    _use_kv_cache: bool = True
 
 
 def _get_supervision_labels_and_weights(
@@ -127,12 +127,13 @@ class DlrmHSTU(HammerModule):
         is_inference: bool,
         is_dense: bool = False,
         bf16_training: bool = True,
-        enable_kv_cache: bool = True
+        _use_kv_cache: bool = True
     ) -> None:
         super().__init__(is_inference=is_inference)
         logger.info(f"Initialize HSTU module with configs {hstu_configs}")
         self._hstu_configs = hstu_configs
         self._bf16_training: bool = bf16_training
+        self._use_kv_cache:bool = _use_kv_cache
         set_static_max_seq_lens([self._hstu_configs.max_seq_len])
 
         if not is_dense:
@@ -242,6 +243,7 @@ class DlrmHSTU(HammerModule):
                 for _ in range(hstu_configs.hstu_attn_num_layers)
             ],
             is_inference=is_inference,
+            kv_cache=KVCache(max_bytes=8 * 2**30)
         )
 
         # construct HSTU kv cache
@@ -268,7 +270,8 @@ class DlrmHSTU(HammerModule):
                 )
                 for _ in range(hstu_configs.hstu_attn_num_layers)
             ],
-            is_inference=is_inference
+            is_inference=is_inference,
+            kv_cache=KVCache(max_bytes=8 * 2**30)
         )
         self._hstu_transducer: HSTUTransducer = HSTUTransducer(
             stu_module=stu_module_kv,
@@ -354,6 +357,7 @@ class DlrmHSTU(HammerModule):
         seq_embeddings: Dict[str, SequenceEmbedding],
         payload_features: Dict[str, torch.Tensor],
         num_candidates: torch.Tensor,
+        user_ids: List[int]
     ) -> torch.Tensor:
         source_lengths = seq_embeddings[
             self._hstu_configs.uih_post_id_feature_name
@@ -422,6 +426,7 @@ class DlrmHSTU(HammerModule):
                         seq_embeddings=seq_embeddings,
                     ),
                     num_targets=num_candidates,
+                    user_ids=user_ids
                 )
         candidates_user_embeddings = candidates_user_embeddings.to(dtype)
 
@@ -538,6 +543,7 @@ class DlrmHSTU(HammerModule):
         uih_seq_lengths: torch.Tensor,
         max_num_candidates: int,
         num_candidates: torch.Tensor,
+        user_ids: List[int]
     ) -> Tuple[
         torch.Tensor,
         torch.Tensor,
@@ -545,6 +551,7 @@ class DlrmHSTU(HammerModule):
         Optional[torch.Tensor],
         Optional[torch.Tensor],
         Optional[torch.Tensor],
+        Optional[List[int]]
     ]:
         # merge uih and candidates embeddings
         for (
@@ -581,6 +588,7 @@ class DlrmHSTU(HammerModule):
                 seq_embeddings=seq_embeddings,
                 payload_features=payload_features,
                 num_candidates=num_candidates,
+                user_ids=user_ids
             )
         with record_function("## multitask_module ##"):
             supervision_labels, supervision_weights = (

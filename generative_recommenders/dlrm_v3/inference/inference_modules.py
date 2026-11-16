@@ -250,4 +250,5 @@ def move_sparse_output_to_device(
     }
     for k, v in payload_features.items():
         payload_features[k] = v.to(device)
+    
     return seq_embeddings, payload_features, uih_seq_lengths, num_candidates

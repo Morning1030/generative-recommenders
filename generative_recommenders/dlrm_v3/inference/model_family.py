@@ -152,7 +152,49 @@ class HSTUModelFamily:
                 max_num_candidates,
                 num_candidates,
                 dt_sparse,
+                user_ids
             ) = self.sparse.predict(samples)
+            
+            # ===== Debug batch information =====
+            print("\n========== Batch Debug ==========")
+
+            # 1. User IDs
+            print(f"user_ids: {user_ids}")
+            
+            uih_lens = uih_seq_lengths.detach().cpu().tolist()
+            print(f"uih_seq_lengths: {uih_lens}")
+
+            # 3. Number of candidates per request
+            if isinstance(num_candidates, torch.Tensor):
+                candidate_lens = num_candidates.detach().cpu().tolist()
+
+            print(f"num_candidates: {candidate_lens}")
+
+            # 4. Total sequence length per request
+            total_lens = [
+                uih + candidate
+                for uih, candidate in zip(uih_lens, candidate_lens)
+            ]
+
+            print(f"total sequence lengths (UIH + candidates): {total_lens}")
+
+            # 5. Sequence embedding shape
+            print(f"seq_embeddings keys: {seq_embeddings.keys()}")
+            # print("user_ids in seq_emb:", seq_embeddings['user_id'].embedding)
+            # for key, embedding in seq_embeddings.items():
+            #     print(f"\n[{key}]")
+            #     print(f"embedding: {embedding.lengths}")
+                
+            # 6. Other metadata
+            print(f"max_uih_len: {max_uih_len}")
+            print(f"max_num_candidates: {max_num_candidates}")
+
+            if payload_features is not None:
+                print("uih_offsets: ", payload_features['uih_offsets'])
+                print("candidate_offsets: ", payload_features['candidate_offsets'])
+
+            print("=================================\n")
+            # breakpoint()
             torch.cuda.nvtx.range_push("dense predict")
             try:
                 out = self.dense.predict(
@@ -162,6 +204,7 @@ class HSTUModelFamily:
                     uih_seq_lengths,
                     max_num_candidates,
                     num_candidates,
+                    user_ids
                 )
                 (  # pyre-ignore [23]
                     mt_target_preds,
@@ -311,6 +354,7 @@ class ModelFamilySparseDist:
             module: torch.nn.Module = none_throws(self.module)
             assert self.module is not None
             uih_features = samples.uih_features_kjt
+            user_ids = uih_features["user_id"].values().tolist()
             candidates_features = samples.candidates_features_kjt
             t0: float = time.time()
             torch.cuda.nvtx.range_push("Embedding Lookup")
@@ -338,6 +382,7 @@ class ModelFamilySparseDist:
                 max_num_candidates,
                 num_candidates,
                 dt_sparse,
+                user_ids
             )
 
 
@@ -524,6 +569,7 @@ class ModelFamilyDenseDist:
         uih_seq_lengths: Optional[torch.Tensor],
         max_num_candidates: int,
         num_candidates: Optional[torch.Tensor],
+        user_ids:Optional[List[int]]
     ) -> Optional[
         Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], float]
     ]:
@@ -665,6 +711,7 @@ class ModelFamilyDenseSingleWorker:
         uih_seq_lengths: Optional[torch.Tensor],
         max_num_candidates: int,
         num_candidates: Optional[torch.Tensor],
+        user_ids: Optional[List[int]]
     ) -> Optional[
         Tuple[
             torch.Tensor,
@@ -728,6 +775,7 @@ class ModelFamilyDenseSingleWorker:
                     uih_seq_lengths=uih_seq_lengths,
                     max_num_candidates=max_num_candidates,
                     num_candidates=num_candidates,
+                    user_ids=user_ids
                 )
             finally:
                 torch.cuda.nvtx.range_pop()

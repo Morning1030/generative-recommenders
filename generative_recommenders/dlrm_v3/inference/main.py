@@ -184,8 +184,8 @@ class Runner:
                 self.result_batches.append(len(qitem.query_ids))
             finally:
                 torch.cuda.nvtx.range_pop()
-        except Exception as ex:  # pylint: disable=broad-except
-            logger.error("thread: failed, %s", ex)
+        except Exception:
+            logger.exception("thread: failed")
             return
         
         if mt_target_preds is None:
@@ -717,7 +717,7 @@ def run(
       "num_repeats", ds.num_repeats,
       "remaining_queries", ds.remaining_queries)
     
-    breakpoint()
+    # breakpoint()
     model_family.load(model_path)
 
 
@@ -725,6 +725,7 @@ def run(
     # warmup
     torch.cuda.nvtx.range_push("DLRMv3::Warmup Run")
     try:
+        warmup_latencies = []
         for autotune_bs in range(batchsize, 0, -1):
             logger.warning(f"Autotune for batch size {autotune_bs}")
             warmup_ids = list(range(autotune_bs))
@@ -737,8 +738,29 @@ def run(
                     model_family.predict(sample)
                 else:
                     for s in sample:
+                        torch.cuda.synchronize()
+                        start = time.perf_counter()
                         model_family.predict(s)
+                        torch.cuda.synchronize()
+                        elapsed = time.perf_counter() - start
+
+                        warmup_latencies.append(elapsed)
+
             ds.unload_query_samples(None)
+        latencies_ms = np.array(warmup_latencies) * 1000
+
+        total_time = np.sum(warmup_latencies)
+        total_samples = sum(
+            s.batch_size if hasattr(s, "batch_size") else autotune_bs
+            for s in []
+        )
+        print("\n========== Warmup Performance ==========")
+        print(f"Number of predict calls: {len(latencies_ms)}")
+        print(f"Mean latency: {np.mean(latencies_ms):.3f} ms")
+        print(f"P50 latency: {np.percentile(latencies_ms, 50):.3f} ms")
+        print(f"P95 latency: {np.percentile(latencies_ms, 95):.3f} ms")
+        print(f"Total predict time: {total_time:.3f} sec")
+        print("========================================\n")
         for h in logger.handlers:
             h.flush()
         logger.info("Model forward warmup done")

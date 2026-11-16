@@ -84,19 +84,32 @@ class KVCache():
             l.v_cache = torch.cat(v) if v else like.new_empty((0, l._num_heads * l._hidden_dim))
             l.kv_caching_offsets = cache_offsets
             l.max_kv_caching_len = max_kv_caching_len
+        
             
     def save(self, layers, user_ids, kv_caching_lengths):
-        offs = torch.ops.fbgemm.asynchronous_complete_cumsum(kv_caching_lengths)
+        lens = kv_caching_lengths.tolist()
+        offs = [0]
+        for n in lens:
+            offs.append(offs[-1] + n)
         for i, uid in enumerate(user_ids):
-            if  kv_caching_lengths[i] > self.length(uid):
-                start = offs[i], end = offs[i + 1]
+            if lens[i] > self.length(uid):
+                s, e = offs[i], offs[i + 1]
+                for j, l in enumerate(layers):
+                    print(
+                        f"\n[KVCache Save] user={uid}, layer={j}, start={s}, end={e},"
+                        f"K shape={l.k_cache.shape}, "
+                        f"V shape={l.v_cache.shape}, "
+                        f"K slice shape={l.k_cache[s:e].shape}, "
+                        f"V slice shape={l.v_cache[s:e].shape}"
+                    )
                 self.update(
                     uid,
-                    torch.stack([l.k_cache[start:end] for l in layers]),
-                    torch.stack([l.v_cache[start:end] for l in layers])
+                    torch.stack([l.k_cache[s:e] for l in layers]),
+                    torch.stack([l.v_cache[s:e] for l in layers]),
                 )
-        for l in layers:
-            l.reset_kv_cache()
+        
+        # for l in layers:
+        #     l.reset_kv_cache()
             
 class STU(HammerModule, abc.ABC):
     def cached_forward(
@@ -159,9 +172,11 @@ def _update_kv_cache(
             kv_caching_lengths
         )
         delta_offsets = seq_offsets - kv_caching_offsets
+        k2 = fx_unwrap_optional_tensor(k); k2 = k2.flatten(1, 2) if k2.dim() == 3 else k2
+        v2 = fx_unwrap_optional_tensor(v); v2 = v2.flatten(1, 2) if v2.dim() == 3 else v2
         k_cache, _ = split_2D_jagged(
             max_seq_len=max_seq_len,
-            values=fx_unwrap_optional_tensor(k).flatten(1, 2),
+            values=k2,
             max_len_left=None,
             max_len_right=None,
             offsets_left=kv_caching_offsets,
@@ -169,7 +184,7 @@ def _update_kv_cache(
         )
         v_cache, _ = split_2D_jagged(
             max_seq_len=max_seq_len,
-            values=fx_unwrap_optional_tensor(v).flatten(1, 2),
+            values=v2,
             max_len_left=None,
             max_len_right=None,
             offsets_left=kv_caching_offsets,
@@ -516,7 +531,10 @@ class STUStack(STU):
         num_targets: torch.Tensor,
         max_kv_caching_len: int = 0,
         kv_caching_lengths: Optional[torch.Tensor] = None,
+        user_ids: Optional[List[int]] = None
     ) -> torch.Tensor:
+        print(f'IN STUStack FORWARD')
+        # breakpoint()
         for layer in self._stu_layers:
             x = layer(
                 x=x,
@@ -527,6 +545,11 @@ class STUStack(STU):
                 max_kv_caching_len=max_kv_caching_len,
                 kv_caching_lengths=kv_caching_lengths,
             )
+        self.kv_cache.save(
+            layers=self._stu_layers,
+            user_ids=user_ids,
+            kv_caching_lengths=kv_caching_lengths
+        )
         return x
 
     def cached_forward(
@@ -541,6 +564,8 @@ class STUStack(STU):
         cached_lens=None,
         cache_offsets=None
     ) -> torch.Tensor:
+        print(f'IN STUStack CACHED_FORWARD')
+        # breakpoint()
         self.kv_cache.load(
             layers=self._stu_layers,
             user_ids=user_ids,

@@ -2788,6 +2788,7 @@ def triton_hstu_attention_fwd(
         workspace_ptr=workspace,
         sort_by_length_indices=sort_by_length_indices,
         seq_offsets=seq_offsets,
+        delta_offsets=None,
         num_targets=num_targets,
         Out=out,
         stride_qm=q.stride(0),

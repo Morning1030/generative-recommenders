@@ -17,7 +17,7 @@
 # pyre-strict
 
 import logging
-from typing import Dict, Optional, Tuple
+from typing import Dict, Optional, Tuple, List
 
 import torch
 from generative_recommenders.common import fx_unwrap_optional_tensor, HammerModule, HammerKernel
@@ -340,11 +340,14 @@ class HSTUTransducer(HammerModule):
             seq_timestamps: torch.Tensor,
             num_targets: torch.Tensor,
             seq_payloads: Dict[str, torch.Tensor],
+            user_ids: List[int]
         ) -> Tuple[
             torch.Tensor,
             Optional[torch.Tensor],
         ]:
-        if self._cache_lengths is not None:
+        assert len(user_ids) == seq_lengths.numel()
+        kv = self._stu_module.kv_cache
+        if any(kv.length(u) for u in user_ids):
             return self.cached_forward(
                 max_uih_len=max_uih_len,
                 max_targets=max_targets,
@@ -355,6 +358,7 @@ class HSTUTransducer(HammerModule):
                 seq_timestamps=seq_timestamps,
                 num_targets=num_targets,
                 seq_payloads=seq_payloads,
+                user_ids=user_ids
             )
 
         (
@@ -378,7 +382,6 @@ class HSTUTransducer(HammerModule):
             num_targets=num_targets,
             seq_payloads=seq_payloads,
         )
-
         cache_lengths = seq_lengths - num_targets      # contextual + UIH，不含候選
 
         encoded_embeddings = self._stu_module(
@@ -389,8 +392,8 @@ class HSTUTransducer(HammerModule):
             num_targets=num_targets,
             max_kv_caching_len=max_seq_len - max_targets,
             kv_caching_lengths=cache_lengths,
+            user_ids=user_ids
         )
-        self._cache_lengths = cache_lengths
 
         # 輸出是完整序列，後處理和原本 forward 完全相同
         encoded_embeddings, encoded_candidate_embeddings = self._postprocess(
@@ -418,11 +421,11 @@ class HSTUTransducer(HammerModule):
         seq_timestamps: torch.Tensor,
         num_targets: torch.Tensor,
         seq_payloads: Dict[str, torch.Tensor],
+        user_ids: List[int]
     ) -> Tuple[
         torch.Tensor,
         Optional[torch.Tensor],
     ]:
-        assert self._cache_lengths is not None
         (
             max_seq_len,
             total_uih_len,
@@ -444,9 +447,16 @@ class HSTUTransducer(HammerModule):
             num_targets=num_targets,
             seq_payloads=seq_payloads,
         )
-
-        prime_offsets = torch.ops.fbgemm.asynchronous_complete_cumsum(self._cache_lengths)
+        
+        kv = self._stu_module.kv_cache
+        uih_lens = (seq_lengths - num_targets).tolist()
+        assert len(user_ids) == len(uih_lens)
+        cached_lens = [min(kv.length(u), n) for u, n in zip(user_ids, uih_lens)]
+        cache_lengths = torch.tensor(cached_lens, device=seq_lengths.device, dtype=seq_lengths.dtype)
+        
+        prime_offsets = torch.ops.fbgemm.asynchronous_complete_cumsum(cache_lengths)
         delta_offsets = seq_offsets - prime_offsets            # 每個 user 的 delta = 新增 UIH + 候選
+        
         _, delta_x = split_2D_jagged(
                     max_seq_len=max_seq_len,
                     values=seq_embeddings,
@@ -457,8 +467,14 @@ class HSTUTransducer(HammerModule):
                     kernel=HammerKernel.TRITON,
                 )
         
-        self._cache_lengths = seq_lengths - num_targets
-        
+        print("\n========== Batch Debug ==========")
+        print(f'seq_lengths={seq_lengths}')
+        print(f'seq_offsets={seq_offsets}')
+        print(f'num_targets={num_targets}')
+        print(f'prime_offsets={prime_offsets}')
+        print(f'delta_offsets={delta_offsets}')
+        print("\n=================================")
+        # breakpoint()
         encoded_embeddings = self._stu_module.cached_forward(
             delta_x=delta_x,
             num_targets=num_targets,
@@ -466,8 +482,8 @@ class HSTUTransducer(HammerModule):
             max_delta_len=max_uih_len + max_targets,
             kv_caching_lengths=seq_lengths - num_targets,
             delta_offsets=delta_offsets,
-            user_ids=
-            cached_lens=self._cache_lengths,
+            user_ids=user_ids,
+            cached_lens=cached_lens,
             cache_offsets=prime_offsets
         )
         
