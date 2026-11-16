@@ -703,7 +703,24 @@ def run(
             offline_target_qps=settings.offline_expected_qps,
             target_duration=settings.min_duration_ms,
         )
+    print("is_streaming", is_streaming)
+    print("max_seq_len", ds.ds._max_seq_len,
+      "max_num_candidates", hstu_config.max_num_candidates,
+      "max_num_candidates_inference", hstu_config.max_num_candidates_inference,
+      "contextual", hstu_config.contextual_feature_to_max_length,
+      "_max_uih_len", ds.ds._max_uih_len)
+    print("train_ts", ds.ds.train_ts, "total_ts", ds.ds.total_ts,
+      "num_files", ds.ds.num_files, "users_per_file", ds.ds.users_per_file)
+    print("start_ts", ds.start_ts, "inference_ts", ds.inference_ts)
+    print("num_unique_requests", ds.num_unique_requests)
+    print("total_requests", ds.total_requests,
+      "num_repeats", ds.num_repeats,
+      "remaining_queries", ds.remaining_queries)
+    
+    breakpoint()
     model_family.load(model_path)
+
+
 
     # warmup
     torch.cuda.nvtx.range_push("DLRMv3::Warmup Run")

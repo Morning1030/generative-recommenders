@@ -457,15 +457,20 @@ class HSTUTransducer(HammerModule):
                     kernel=HammerKernel.TRITON,
                 )
         
+        self._cache_lengths = seq_lengths - num_targets
+        
         encoded_embeddings = self._stu_module.cached_forward(
             delta_x=delta_x,
             num_targets=num_targets,
             max_kv_caching_len=max_seq_len - max_targets,
             max_delta_len=max_uih_len + max_targets,
             kv_caching_lengths=seq_lengths - num_targets,
-            delta_offsets=delta_offsets
+            delta_offsets=delta_offsets,
+            user_ids=
+            cached_lens=self._cache_lengths,
+            cache_offsets=prime_offsets
         )
-        self._cache_lengths = seq_lengths - num_targets
+        
 
         _, delta_timestamps = split_2D_jagged(
             max_seq_len=max_seq_len,
