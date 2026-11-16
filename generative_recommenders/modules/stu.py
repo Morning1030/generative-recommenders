@@ -108,8 +108,8 @@ class KVCache():
                     torch.stack([l.v_cache[s:e] for l in layers]),
                 )
         
-        # for l in layers:
-        #     l.reset_kv_cache()
+        for l in layers:
+            l.reset_kv_cache()
             
 class STU(HammerModule, abc.ABC):
     def cached_forward(
@@ -521,6 +521,7 @@ class STUStack(STU):
         super().__init__(is_inference=is_inference)
         self.kv_cache = kv_cache
         self._stu_layers: torch.nn.ModuleList = torch.nn.ModuleList(modules=stu_list)
+        self._fwd_lock = threading.RLock()
 
     def forward(
         self,
@@ -535,21 +536,23 @@ class STUStack(STU):
     ) -> torch.Tensor:
         print(f'IN STUStack FORWARD')
         # breakpoint()
-        for layer in self._stu_layers:
-            x = layer(
-                x=x,
-                x_lengths=x_lengths,
-                x_offsets=x_offsets,
-                max_seq_len=max_seq_len,
-                num_targets=num_targets,
-                max_kv_caching_len=max_kv_caching_len,
-                kv_caching_lengths=kv_caching_lengths,
-            )
-        self.kv_cache.save(
-            layers=self._stu_layers,
-            user_ids=user_ids,
-            kv_caching_lengths=kv_caching_lengths
-        )
+        with self._fwd_lock:
+            for layer in self._stu_layers:
+                x = layer(
+                    x=x,
+                    x_lengths=x_lengths,
+                    x_offsets=x_offsets,
+                    max_seq_len=max_seq_len,
+                    num_targets=num_targets,
+                    max_kv_caching_len=max_kv_caching_len,
+                    kv_caching_lengths=kv_caching_lengths,
+                )
+            if user_ids is not None and kv_caching_lengths is not None:
+                self.kv_cache.save(
+                    layers=self._stu_layers,
+                    user_ids=user_ids,
+                    kv_caching_lengths=kv_caching_lengths
+                )
         return x
 
     def cached_forward(
@@ -566,27 +569,28 @@ class STUStack(STU):
     ) -> torch.Tensor:
         print(f'IN STUStack CACHED_FORWARD')
         # breakpoint()
-        self.kv_cache.load(
-            layers=self._stu_layers,
-            user_ids=user_ids,
-            cached_lens=cached_lens,
-            cache_offsets=cache_offsets,
-            max_kv_caching_len=max_kv_caching_len,
-            like=delta_x)
-        
-        for layer in self._stu_layers:
-            delta_x = layer.cached_forward(  # pyre-ignore [29]
-                delta_x=delta_x,
-                num_targets=num_targets,
+        with self._fwd_lock:
+            self.kv_cache.load(
+                layers=self._stu_layers,
+                user_ids=user_ids,
+                cached_lens=cached_lens,
+                cache_offsets=cache_offsets,
                 max_kv_caching_len=max_kv_caching_len,
-                max_delta_len=max_delta_len,
-                kv_caching_lengths=kv_caching_lengths,
-                delta_offsets=delta_offsets
-            )
+                like=delta_x)
             
-        self.kv_cache.save(
-            layers=self._stu_layers,
-            user_ids=user_ids,
-            kv_caching_lengths=kv_caching_lengths
-        )
+            for layer in self._stu_layers:
+                delta_x = layer.cached_forward(  # pyre-ignore [29]
+                    delta_x=delta_x,
+                    num_targets=num_targets,
+                    max_kv_caching_len=max_kv_caching_len,
+                    max_delta_len=max_delta_len,
+                    kv_caching_lengths=kv_caching_lengths,
+                    delta_offsets=delta_offsets
+                )
+                
+            self.kv_cache.save(
+                layers=self._stu_layers,
+                user_ids=user_ids,
+                kv_caching_lengths=kv_caching_lengths
+            )
         return delta_x
