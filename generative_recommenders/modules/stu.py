@@ -99,8 +99,8 @@ class KVCache():
             l.max_kv_caching_len = max_kv_caching_len
         
             
-    def save(self, layers, user_ids, kv_caching_lengths):
-        lens = kv_caching_lengths.tolist()
+    def save(self, layers, user_ids, uih_lens):
+        lens = uih_lens
         offs = [0]
         for n in lens:
             offs.append(offs[-1] + n)
@@ -545,7 +545,8 @@ class STUStack(STU):
         num_targets: torch.Tensor,
         max_kv_caching_len: int = 0,
         kv_caching_lengths: Optional[torch.Tensor] = None,
-        user_ids: Optional[List[int]] = None
+        user_ids: Optional[List[int]] = None,
+        uih_lens=None
     ) -> torch.Tensor:
         # print(f'IN STUStack FORWARD')
         # breakpoint()
@@ -564,7 +565,7 @@ class STUStack(STU):
                 self.kv_cache.save(
                     layers=self._stu_layers,
                     user_ids=user_ids,
-                    kv_caching_lengths=kv_caching_lengths
+                    uih_lens=uih_lens
                 )
         return x
 
@@ -579,7 +580,8 @@ class STUStack(STU):
         user_ids: Optional[List[int]] = None,
         cached_lens=None,
         cache_offsets=None,
-        kv_entries=None
+        kv_entries=None,
+        uih_lens=None,
     ) -> torch.Tensor:
         # print(f'IN STUStack CACHED_FORWARD')
         # breakpoint()
@@ -605,6 +607,6 @@ class STUStack(STU):
             self.kv_cache.save(
                 layers=self._stu_layers,
                 user_ids=user_ids,
-                kv_caching_lengths=kv_caching_lengths
+                uih_lens=uih_lens
             )
         return delta_x

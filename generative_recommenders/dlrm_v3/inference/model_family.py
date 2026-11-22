@@ -155,6 +155,8 @@ class HSTUModelFamily:
                 user_ids
             ) = self.sparse.predict(samples)
             
+            uih_lens_cpu = uih_seq_lengths.tolist()
+            
             # ===== Debug batch information =====
             # print("\n========== Batch Debug ==========")
 
@@ -204,7 +206,8 @@ class HSTUModelFamily:
                     uih_seq_lengths,
                     max_num_candidates,
                     num_candidates,
-                    user_ids
+                    user_ids,
+                    uih_lens_cpu
                 )
                 (  # pyre-ignore [23]
                     mt_target_preds,
@@ -711,7 +714,8 @@ class ModelFamilyDenseSingleWorker:
         uih_seq_lengths: Optional[torch.Tensor],
         max_num_candidates: int,
         num_candidates: Optional[torch.Tensor],
-        user_ids: Optional[List[int]]
+        user_ids: Optional[List[int]],
+        uih_lens_cpu: Optional[List[int]] = None
     ) -> Optional[
         Tuple[
             torch.Tensor,
@@ -775,7 +779,8 @@ class ModelFamilyDenseSingleWorker:
                     uih_seq_lengths=uih_seq_lengths,
                     max_num_candidates=max_num_candidates,
                     num_candidates=num_candidates,
-                    user_ids=user_ids
+                    user_ids=user_ids,
+                    uih_lens_cpu=uih_lens_cpu
                 )
             finally:
                 torch.cuda.nvtx.range_pop()

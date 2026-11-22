@@ -357,7 +357,8 @@ class DlrmHSTU(HammerModule):
         seq_embeddings: Dict[str, SequenceEmbedding],
         payload_features: Dict[str, torch.Tensor],
         num_candidates: torch.Tensor,
-        user_ids: List[int]
+        user_ids: Optional[List[int]] = None,
+        uih_lens_cpu: Optional[List[int]] = None
     ) -> torch.Tensor:
         source_lengths = seq_embeddings[
             self._hstu_configs.uih_post_id_feature_name
@@ -413,6 +414,10 @@ class DlrmHSTU(HammerModule):
                     if self._use_kv_cache
                     else self._hstu_transducer
                 )
+                kv_kwargs = (
+                    dict(user_ids=user_ids, uih_lens_cpu=uih_lens_cpu)
+                    if self._use_kv_cache else {}
+                )
                 candidates_user_embeddings, _ = transducer_fn(
                     max_uih_len=max_uih_len,
                     max_targets=max_candidates,
@@ -426,7 +431,7 @@ class DlrmHSTU(HammerModule):
                         seq_embeddings=seq_embeddings,
                     ),
                     num_targets=num_candidates,
-                    user_ids=user_ids
+                    **kv_kwargs
                 )
         candidates_user_embeddings = candidates_user_embeddings.to(dtype)
 
@@ -543,7 +548,8 @@ class DlrmHSTU(HammerModule):
         uih_seq_lengths: torch.Tensor,
         max_num_candidates: int,
         num_candidates: torch.Tensor,
-        user_ids: List[int]
+        user_ids: List[int],
+        uih_lens_cpu: Optional[List[int]] = None
     ) -> Tuple[
         torch.Tensor,
         torch.Tensor,
@@ -588,7 +594,8 @@ class DlrmHSTU(HammerModule):
                 seq_embeddings=seq_embeddings,
                 payload_features=payload_features,
                 num_candidates=num_candidates,
-                user_ids=user_ids
+                user_ids=user_ids,
+                uih_lens_cpu=uih_lens_cpu
             )
         with record_function("## multitask_module ##"):
             supervision_labels, supervision_weights = (
