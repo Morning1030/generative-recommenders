@@ -303,6 +303,7 @@ def hstu_preprocess_and_attention(
         attn_output = attn_output.view(-1, hidden_dim * num_heads)
         k = None
         v = None
+
     else:
         u, q, k, v = hstu_compute_uqvk(
             x=x,
@@ -316,6 +317,12 @@ def hstu_preprocess_and_attention(
             uvqk_bias=uvqk_bias,
             kernel=kernel,
         )
+        # print(f'u.shape = {u.shape}')
+        # print(f'q.shape = {q.shape}')
+        # print(f'k.shape = {k.shape}')
+        # print(f'v.shape = {v.shape}')
+        # breakpoint()
+
         attn_output = hstu_mha(
             max_seq_len=max_seq_len,
             alpha=attn_alpha,

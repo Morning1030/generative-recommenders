@@ -275,6 +275,8 @@ class HSTUTransducer(HammerModule):
         if not self._is_inference:
             seq_embeddings = seq_embeddings.to(self._training_dtype)
 
+        # print(f'seq_embedding shape: {seq_embeddings.shape}')
+
         (
             max_seq_len,
             total_uih_len,
@@ -296,7 +298,7 @@ class HSTUTransducer(HammerModule):
             num_targets=num_targets,
             seq_payloads=seq_payloads,
         )
-
+        # print(f'seq_embedding shape after preprocess: {seq_embeddings.shape}')
         encoded_embeddings = self._hstu_compute(
             max_seq_len=max_seq_len,
             seq_lengths=seq_lengths,
@@ -305,7 +307,7 @@ class HSTUTransducer(HammerModule):
             seq_embeddings=seq_embeddings,
             num_targets=num_targets,
         )
-
+        # print(f'encoded_embeddings shape after hstu_compute: {encoded_embeddings.shape}')
         encoded_embeddings, encoded_candidate_embeddings = self._postprocess(
             max_seq_len=max_seq_len,
             max_uih_len=max_uih_len,
@@ -325,6 +327,7 @@ class HSTUTransducer(HammerModule):
                 encoded_embeddings = fx_unwrap_optional_tensor(encoded_embeddings).to(
                     orig_dtype
                 )
+        # print(f'encoded_embeddings shape after post_process: {encoded_embeddings.shape}')
         return (
             encoded_candidate_embeddings,
             encoded_embeddings,
@@ -451,7 +454,7 @@ class HSTUTransducer(HammerModule):
         kv = self._stu_module.kv_cache
         uih_lens = (seq_lengths - num_targets).tolist()
         assert len(user_ids) == len(uih_lens)
-        cached_lens = [min(kv.length(u), n) for u, n in zip(user_ids, uih_lens)]
+        cached_lens, kv_entries = kv.plan(user_ids, uih_lens)
         cache_lengths = torch.tensor(cached_lens, device=seq_lengths.device, dtype=seq_lengths.dtype)
         
         prime_offsets = torch.ops.fbgemm.asynchronous_complete_cumsum(cache_lengths)
@@ -467,13 +470,13 @@ class HSTUTransducer(HammerModule):
                     kernel=HammerKernel.TRITON,
                 )
         
-        print("\n========== Batch Debug ==========")
-        print(f'seq_lengths={seq_lengths}')
-        print(f'seq_offsets={seq_offsets}')
-        print(f'num_targets={num_targets}')
-        print(f'prime_offsets={prime_offsets}')
-        print(f'delta_offsets={delta_offsets}')
-        print("\n=================================")
+        # print("\n========== Batch Debug ==========")
+        # print(f'seq_lengths={seq_lengths}')
+        # print(f'seq_offsets={seq_offsets}')
+        # print(f'num_targets={num_targets}')
+        # print(f'prime_offsets={prime_offsets}')
+        # print(f'delta_offsets={delta_offsets}')
+        # print("\n=================================")
         # breakpoint()
         encoded_embeddings = self._stu_module.cached_forward(
             delta_x=delta_x,
@@ -484,7 +487,8 @@ class HSTUTransducer(HammerModule):
             delta_offsets=delta_offsets,
             user_ids=user_ids,
             cached_lens=cached_lens,
-            cache_offsets=prime_offsets
+            cache_offsets=prime_offsets,
+            kv_entries=kv_entries
         )
         
 

@@ -156,44 +156,44 @@ class HSTUModelFamily:
             ) = self.sparse.predict(samples)
             
             # ===== Debug batch information =====
-            print("\n========== Batch Debug ==========")
+            # print("\n========== Batch Debug ==========")
 
             # 1. User IDs
-            print(f"user_ids: {user_ids}")
+            # print(f"user_ids: {user_ids}")
             
-            uih_lens = uih_seq_lengths.detach().cpu().tolist()
-            print(f"uih_seq_lengths: {uih_lens}")
+            # uih_lens = uih_seq_lengths.detach().cpu().tolist()
+            # print(f"uih_seq_lengths: {uih_lens}")
 
-            # 3. Number of candidates per request
-            if isinstance(num_candidates, torch.Tensor):
-                candidate_lens = num_candidates.detach().cpu().tolist()
+            # # 3. Number of candidates per request
+            # if isinstance(num_candidates, torch.Tensor):
+            #     candidate_lens = num_candidates.detach().cpu().tolist()
 
-            print(f"num_candidates: {candidate_lens}")
+            # print(f"num_candidates: {candidate_lens}")
 
-            # 4. Total sequence length per request
-            total_lens = [
-                uih + candidate
-                for uih, candidate in zip(uih_lens, candidate_lens)
-            ]
+            # # 4. Total sequence length per request
+            # total_lens = [
+            #     uih + candidate
+            #     for uih, candidate in zip(uih_lens, candidate_lens)
+            # ]
 
-            print(f"total sequence lengths (UIH + candidates): {total_lens}")
+            # print(f"total sequence lengths (UIH + candidates): {total_lens}")
 
             # 5. Sequence embedding shape
-            print(f"seq_embeddings keys: {seq_embeddings.keys()}")
+            # print(f"seq_embeddings keys: {seq_embeddings.keys()}")
             # print("user_ids in seq_emb:", seq_embeddings['user_id'].embedding)
             # for key, embedding in seq_embeddings.items():
             #     print(f"\n[{key}]")
             #     print(f"embedding: {embedding.lengths}")
                 
             # 6. Other metadata
-            print(f"max_uih_len: {max_uih_len}")
-            print(f"max_num_candidates: {max_num_candidates}")
+            # print(f"max_uih_len: {max_uih_len}")
+            # print(f"max_num_candidates: {max_num_candidates}")
 
-            if payload_features is not None:
-                print("uih_offsets: ", payload_features['uih_offsets'])
-                print("candidate_offsets: ", payload_features['candidate_offsets'])
+            # if payload_features is not None:
+            #     print("uih_offsets: ", payload_features['uih_offsets'])
+            #     print("candidate_offsets: ", payload_features['candidate_offsets'])
 
-            print("=================================\n")
+            # print("=================================\n")
             # breakpoint()
             torch.cuda.nvtx.range_push("dense predict")
             try:

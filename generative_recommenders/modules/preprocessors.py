@@ -226,6 +226,7 @@ class ContextualPreprocessor(InputPreprocessor):
         torch.Tensor,
         Dict[str, torch.Tensor],
     ]:
+        # print(f'before preprocess seq_embeddings:{seq_embeddings.shape}')
         output_seq_embeddings = self._content_embedding_mlp(seq_embeddings)
         if len(self._additional_embedding_features) > 0:
             additional_embeddings = torch.cat(
@@ -320,7 +321,6 @@ class ContextualPreprocessor(InputPreprocessor):
                 output_total_uih_len
                 + self._max_contextual_seq_len * output_seq_lengths.size(0)
             )
-
         return (
             output_max_seq_len,
             output_total_uih_len,

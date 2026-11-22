@@ -72,14 +72,27 @@ class KVCache():
             self._dict.move_to_end(uid)
             self._bytes += self._nbytes((k, v))
             while self._bytes > self._max_bytes and len(self._dict) > 1:
+                # print("pop kv cache")
                 _, ev = self._dict.popitem(last=False)
                 self._bytes -= self._nbytes(ev)
-                
-    def load(self, layers, user_ids, cached_lens, cache_offsets, max_kv_caching_len, like):
+    def plan(self, user_ids, uih_lens):
+        ents, cached = [], []
+        with self._lock:
+            for u, n in zip(user_ids, uih_lens):
+                e = self._dict.get(u)               # e would be a tuple of (k, v)
+                if e is not None:
+                    self._dict.move_to_end(u)
+                    ents.append(e)
+                    cached.append(min(e[0].shape[1], n))
+                else:
+                    ents.append(None)
+                    cached.append(0)
+        return cached, ents           
+    def load(self, layers, ents, cached_lens, cache_offsets, max_kv_caching_len, like):
         for i, l in enumerate(layers):
             # user_id, k, layer i, up to cached_len of this request
-            k = [self._dict[u][0][i, :c] for u, c in zip(user_ids, cached_lens) if c]
-            v = [self._dict[u][1][i, :c] for u, c in zip(user_ids, cached_lens) if c]
+            k = [e[0][i, :c] for e, c in zip(ents, cached_lens) if c]
+            v = [e[1][i, :c] for e, c in zip(ents, cached_lens) if c]
             l.k_cache = torch.cat(k) if k else like.new_empty((0, l._num_heads * l._attention_dim))
             l.v_cache = torch.cat(v) if v else like.new_empty((0, l._num_heads * l._hidden_dim))
             l.kv_caching_offsets = cache_offsets
@@ -94,14 +107,14 @@ class KVCache():
         for i, uid in enumerate(user_ids):
             if lens[i] > self.length(uid):
                 s, e = offs[i], offs[i + 1]
-                for j, l in enumerate(layers):
-                    print(
-                        f"\n[KVCache Save] user={uid}, layer={j}, start={s}, end={e},"
-                        f"K shape={l.k_cache.shape}, "
-                        f"V shape={l.v_cache.shape}, "
-                        f"K slice shape={l.k_cache[s:e].shape}, "
-                        f"V slice shape={l.v_cache[s:e].shape}"
-                    )
+                # for j, l in enumerate(layers):
+                #     print(
+                #         f"\n[KVCache Save] user={uid}, layer={j}, start={s}, end={e},"
+                #         f"K shape={l.k_cache.shape}, "
+                #         f"V shape={l.v_cache.shape}, "
+                #         f"K slice shape={l.k_cache[s:e].shape}, "
+                #         f"V slice shape={l.v_cache[s:e].shape}"
+                #     )
                 self.update(
                     uid,
                     torch.stack([l.k_cache[s:e] for l in layers]),
@@ -534,7 +547,7 @@ class STUStack(STU):
         kv_caching_lengths: Optional[torch.Tensor] = None,
         user_ids: Optional[List[int]] = None
     ) -> torch.Tensor:
-        print(f'IN STUStack FORWARD')
+        # print(f'IN STUStack FORWARD')
         # breakpoint()
         with self._fwd_lock:
             for layer in self._stu_layers:
@@ -565,14 +578,15 @@ class STUStack(STU):
         delta_offsets: Optional[torch.Tensor] = None,
         user_ids: Optional[List[int]] = None,
         cached_lens=None,
-        cache_offsets=None
+        cache_offsets=None,
+        kv_entries=None
     ) -> torch.Tensor:
-        print(f'IN STUStack CACHED_FORWARD')
+        # print(f'IN STUStack CACHED_FORWARD')
         # breakpoint()
         with self._fwd_lock:
             self.kv_cache.load(
                 layers=self._stu_layers,
-                user_ids=user_ids,
+                ents=kv_entries,
                 cached_lens=cached_lens,
                 cache_offsets=cache_offsets,
                 max_kv_caching_len=max_kv_caching_len,

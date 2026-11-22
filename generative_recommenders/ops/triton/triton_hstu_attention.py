@@ -64,6 +64,7 @@ try:
 except ImportError:
     from generative_recommenders.ops.triton.triton_attention_utils import acc_dq
 
+_seen_cfg=set()
 
 def _host_descriptor_pre_hook(nargs):
     if not tensor_descriptor_tma:
@@ -2821,6 +2822,15 @@ def triton_hstu_attention_fwd(
         ENABLE_TMA=enable_tma,
         TMA_DESC_SIZE=TMA_DESC_SIZE,
     )
+    kern = _hstu_attn_fwd
+    bc = getattr(kern, "best_config", None) or getattr(getattr(kern, "fn", None), "best_config", None)
+    key = (AUTOTUNE_Z, autotune_max_seq_len(N))
+    if bc is not None and key not in _seen_cfg:
+        _seen_cfg.add(key)
+        bm = bc.kwargs["BLOCK_M"]
+        print(f"[attn] Z={Z} N={N} BLOCK_M={bm} BLOCK_N={bc.kwargs['BLOCK_N']} "
+              f"warps={bc.num_warps} stages={bc.num_stages} "
+              f"grid=({triton.cdiv(N, bm)}, {Z*H})", flush=True)
     return out
 
 

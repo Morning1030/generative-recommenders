@@ -243,7 +243,7 @@ class DlrmHSTU(HammerModule):
                 for _ in range(hstu_configs.hstu_attn_num_layers)
             ],
             is_inference=is_inference,
-            kv_cache=KVCache(max_bytes=8 * 2**30)
+            kv_cache=KVCache(max_bytes=25 * 2**30)
         )
 
         # construct HSTU kv cache
@@ -271,7 +271,7 @@ class DlrmHSTU(HammerModule):
                 for _ in range(hstu_configs.hstu_attn_num_layers)
             ],
             is_inference=is_inference,
-            kv_cache=KVCache(max_bytes=8 * 2**30)
+            kv_cache=KVCache(max_bytes=25 * 2**30)
         )
         self._hstu_transducer: HSTUTransducer = HSTUTransducer(
             stu_module=stu_module_kv,
