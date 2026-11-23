@@ -1,24 +1,24 @@
-WORLD_SIZE=1 \
-MALLOC_MMAP_MAX_=0 \
-MALLOC_TRIM_THRESHOLD_=4294967296 \
-MALLOC_ARENA_MAX=1 \
-NSYS_NVTX_PROFILER_REGISTER_ONLY=0 \
-nsys profile \
-  -o dlrmv3_nsys_malloc_opt \
-  --force-overwrite=true \
-  -t cuda,nvtx,osrt,cublas,cudnn \
-  --cuda-memory-usage=true \
-  --capture-range=nvtx \
-  --nvtx-capture="DLRMv3::Official Run" \
-  --capture-range-end=stop \
-  --stats=true \
-  python generative_recommenders/dlrm_v3/inference/main.py \
-    --dataset sampled-streaming-100b
+# WORLD_SIZE=1 \
+# MALLOC_MMAP_MAX_=0 \
+# MALLOC_TRIM_THRESHOLD_=4294967296 \
+# MALLOC_ARENA_MAX=1 \
+# NSYS_NVTX_PROFILER_REGISTER_ONLY=0 \
+# nsys profile \
+#   -o dlrmv3_nsys_malloc_opt \
+#   --force-overwrite=true \
+#   -t cuda,nvtx,osrt,cublas,cudnn \
+#   --cuda-memory-usage=true \
+#   --capture-range=nvtx \
+#   --nvtx-capture="DLRMv3::Official Run" \
+#   --capture-range-end=stop \
+#   --stats=true \
+#   python generative_recommenders/dlrm_v3/inference/main.py \
+#     --dataset sampled-streaming-100b
 
 WORLD_SIZE=1 \
 NSYS_NVTX_PROFILER_REGISTER_ONLY=0 \
 nsys profile \
-  -o dlrmv3_nsys \
+  -o profile/dlrmv3_nsys_N0_kvcache \
   --force-overwrite=true \
   -t cuda,nvtx,osrt,cublas,cudnn \
   --cuda-memory-usage=true \
@@ -26,6 +26,7 @@ nsys profile \
   --nvtx-capture="DLRMv3::Official Run" \
   --capture-range-end=stop \
   --stats=true \
+  taskset -c 0-15 \
   python generative_recommenders/dlrm_v3/inference/main.py \
     --dataset sampled-streaming-100b
 
@@ -49,24 +50,6 @@ nsys profile \
 #       0.0       9,2495,2406       2517         36,7482.1         26,1314.0          4,9681        236,4323      26,0114.3  PushPop   D2H Transfer
 
 # nsys stats --report cuda_gpu_kern_sum,cuda_gpu_mem_time_sum,cuda_api_sum,nvtx_sum dlrmv3_nsys.nsys-rep
-
-WORLD_SIZE=1 \
-MALLOC_MMAP_MAX_=0 \
-MALLOC_TRIM_THRESHOLD_=4294967296 \
-MALLOC_ARENA_MAX=1 \
-NSYS_NVTX_PROFILER_REGISTER_ONLY=0 \
-python generative_recommenders/dlrm_v3/inference/main.py \
-  --dataset sampled-streaming-100b
-
-
-
-
-
-
-
-
-
-
 
 # Throughput with setSwitchIntervel=0.0005
 # Completed samples per second    : 85.00
