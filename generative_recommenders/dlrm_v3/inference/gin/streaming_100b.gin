@@ -8,8 +8,8 @@ run.find_peak_performance = False
 run.sparse_quant = False
 run.numpy_rand_seed = 123
 run.dataset_path_prefix = "/home/imorning1030/dlrmv3_reduced_dataset_50M"
-run.dataset_percentage = 0.01
+run.dataset_percentage = 0.007
 run.warmup_ratio = 0.3
-run.num_queries = 3490
+run.num_queries = 2450
 # Needs to be tuned for different implementations to balance latency and throughput
 run.target_qps = 250

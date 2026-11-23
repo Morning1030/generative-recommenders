@@ -72,7 +72,7 @@ class KVCache():
             self._dict.move_to_end(uid)
             self._bytes += self._nbytes((k, v))
             while self._bytes > self._max_bytes and len(self._dict) > 1:
-                # print("pop kv cache")
+                print("pop kv cache")
                 _, ev = self._dict.popitem(last=False)
                 self._bytes -= self._nbytes(ev)
     def plan(self, user_ids, uih_lens):
