@@ -160,3 +160,6 @@ cython_debug/
 # trace files
 traces/
 profile/
+mlperf_log_detail.txt
+mlperf_log_trace.json
+mlperf_log_summary.txt
