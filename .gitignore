@@ -163,3 +163,4 @@ profile/
 mlperf_log_summary.txt
 mlperf_log_detail.txt
 mlperf_log_trace.json
+generative_recommenders/dlrm_v3/inference/gin/streaming_100b.gin
