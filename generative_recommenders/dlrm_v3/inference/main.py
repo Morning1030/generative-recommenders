@@ -22,6 +22,7 @@ import array
 import logging
 import random
 import threading
+import triton.runtime.autotuner as _at
 
 logging.basicConfig(level=logging.INFO)
 import os
@@ -58,6 +59,14 @@ from generative_recommenders.dlrm_v3.utils import (
     SUPPORTED_DATASETS,
 )
 # sys.setswitchinterval(0.0005)
+_AT_LOCK = threading.RLock()
+_orig_autotuner_run = _at.Autotuner.run
+
+def _locked_autotuner_run(self, *args, **kwargs):
+    with _AT_LOCK:
+        return _orig_autotuner_run(self, *args, **kwargs)
+
+_at.Autotuner.run = _locked_autotuner_run
 
 logger: logging.Logger = logging.getLogger("main")
 
@@ -741,9 +750,10 @@ def run(
                         torch.cuda.synchronize()
                         start = time.perf_counter()
                         model_family.predict(s)
+                        model_family.predict(s)
                         torch.cuda.synchronize()
+                        model_family.dense.model.clear_kv_cache()
                         elapsed = time.perf_counter() - start
-
                         warmup_latencies.append(elapsed)
 
             ds.unload_query_samples(None)

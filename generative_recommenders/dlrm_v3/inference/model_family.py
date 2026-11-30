@@ -790,6 +790,7 @@ class ModelFamilyDenseSingleWorker:
                 torch.cuda.current_stream().synchronize()   # 只是把原本藏在 .to("cpu") 裡的等待拆出來
             finally:
                 torch.cuda.nvtx.range_pop()
+            self.model.finish_kv_cache()
             torch.cuda.nvtx.range_push("D2H Transfer")
             try:
                 mt_target_preds = mt_target_preds.detach().to(device="cpu")

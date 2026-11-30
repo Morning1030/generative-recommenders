@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from typing import List, Optional, Tuple
 
 import torch
-from generative_recommenders.common import fx_unwrap_optional_tensor, HammerModule
+from generative_recommenders.common import fx_unwrap_optional_tensor, HammerModule, HammerKernel
 from generative_recommenders.ops.hstu_attention import delta_hstu_mha
 from generative_recommenders.ops.hstu_compute import (
     hstu_compute_output,
@@ -44,6 +44,8 @@ class KVCache():
     def __init__(self, max_bytes: int):
         self._dict, self._bytes, self._max_bytes = OrderedDict(), 0, max_bytes
         self._lock = threading.Lock()
+        self._tls = threading.local()
+        self.hit = self.tot = self.evictions = 0
     
     @staticmethod
     def _nbytes(e):
@@ -54,13 +56,19 @@ class KVCache():
         e = self._dict.get(uid)
         return e[0].shape[1] if e is not None else 0 # the shape[1] of k
     
-    def lookup(self, uid):
+    def clear(self):
         with self._lock:
-            e = self._dict.get(uid)
-            # LRU KV cache
-            if e is not None:
-                self._dict.move_to_end(uid)
-            return e
+            self._dict.clear()
+            self._bytes = 0
+            self.hit = self.tot = self.evictions = 0
+    
+    # def lookup(self, uid):
+    #     with self._lock:
+    #         e = self._dict.get(uid)
+    #         # LRU KV cache
+    #         if e is not None:
+    #             self._dict.move_to_end(uid)
+    #         return e
     def update(self, uid, k, v):
         with self._lock:
             old = self._dict.get(uid)
@@ -75,6 +83,8 @@ class KVCache():
                 print("pop kv cache")
                 _, ev = self._dict.popitem(last=False)
                 self._bytes -= self._nbytes(ev)
+                self.evictions += 1
+                
     def plan(self, user_ids, uih_lens):
         ents, cached = [], []
         with self._lock:
@@ -87,42 +97,73 @@ class KVCache():
                 else:
                     ents.append(None)
                     cached.append(0)
-        return cached, ents           
-    def load(self, layers, ents, cached_lens, cache_offsets, max_kv_caching_len, like):
-        for i, l in enumerate(layers):
-            # user_id, k, layer i, up to cached_len of this request
-            k = [e[0][i, :c] for e, c in zip(ents, cached_lens) if c]
-            v = [e[1][i, :c] for e, c in zip(ents, cached_lens) if c]
-            l.k_cache = torch.cat(k) if k else like.new_empty((0, l._num_heads * l._attention_dim))
-            l.v_cache = torch.cat(v) if v else like.new_empty((0, l._num_heads * l._hidden_dim))
-            l.kv_caching_offsets = cache_offsets
-            l.max_kv_caching_len = max_kv_caching_len
+            self.hit += sum(1 for c in cached if c)
+            self.tot += len(cached)
+            
+        return cached, ents
+
+    def gather(self, i, ents, cached_lens, like, dk, dv):   # 取代 load()，不碰 layer
+        k = [e[0][i, :c] for e, c in zip(ents, cached_lens) if c]
+        v = [e[1][i, :c] for e, c in zip(ents, cached_lens) if c]
+        return (torch.cat(k) if k else like.new_empty((0, dk)),
+                torch.cat(v) if v else like.new_empty((0, dv)))
+
+    def prepare(self, kv_out, user_ids, uih_lens):          # 只做 stack，不放進字典
+        offs = [0]
+        for n in uih_lens:
+            offs.append(offs[-1] + n)
+        pending = []
+        for i, uid in enumerate(user_ids):
+            if uih_lens[i] > self.length(uid):
+                s, e = offs[i], offs[i + 1]
+                pending.append((uid,
+                                torch.stack([k[s:e] for k, _ in kv_out]),
+                                torch.stack([v[s:e] for _, v in kv_out])))
+        return pending
+
+    def stash(self, pending, held):                         # held：讓用到的 entry 活到 finish()
+        self._tls.pending, self._tls.held = pending, held
+
+    def finish(self):                                       # 必須在 stream synchronize 之後呼叫
+        for uid, k, v in getattr(self._tls, "pending", []):
+            self.update(uid, k, v)
+        self._tls.pending, self._tls.held = [], []
+        
+    # def load(self, layers, ents, cached_lens, cache_offsets, max_kv_caching_len, like):
+    #     for i, l in enumerate(layers):
+    #         # user_id, k, layer i, up to cached_len of this request
+    #         k = [e[0][i, :c] for e, c in zip(ents, cached_lens) if c]
+    #         v = [e[1][i, :c] for e, c in zip(ents, cached_lens) if c]
+    #         l.k_cache = torch.cat(k) if k else like.new_empty((0, l._num_heads * l._attention_dim))
+    #         l.v_cache = torch.cat(v) if v else like.new_empty((0, l._num_heads * l._hidden_dim))
+    #         l.kv_caching_offsets = cache_offsets
+    #         l.max_kv_caching_len = max_kv_caching_len
         
             
-    def save(self, layers, user_ids, uih_lens):
-        lens = uih_lens
-        offs = [0]
-        for n in lens:
-            offs.append(offs[-1] + n)
-        for i, uid in enumerate(user_ids):
-            if lens[i] > self.length(uid):
-                s, e = offs[i], offs[i + 1]
-                # for j, l in enumerate(layers):
-                #     print(
-                #         f"\n[KVCache Save] user={uid}, layer={j}, start={s}, end={e},"
-                #         f"K shape={l.k_cache.shape}, "
-                #         f"V shape={l.v_cache.shape}, "
-                #         f"K slice shape={l.k_cache[s:e].shape}, "
-                #         f"V slice shape={l.v_cache[s:e].shape}"
-                #     )
-                self.update(
-                    uid,
-                    torch.stack([l.k_cache[s:e] for l in layers]),
-                    torch.stack([l.v_cache[s:e] for l in layers]),
-                )
+    # def save(self, layers, user_ids, uih_lens):
+    #     lens = uih_lens
+    #     offs = [0]
+    #     for n in lens:
+    #         offs.append(offs[-1] + n)
+    #     for i, uid in enumerate(user_ids):
+    #         if lens[i] > self.length(uid):
+    #             s, e = offs[i], offs[i + 1]
+    #             # for j, l in enumerate(layers):
+    #             #     print(
+    #             #         f"\n[KVCache Save] user={uid}, layer={j}, start={s}, end={e},"
+    #             #         f"K shape={l.k_cache.shape}, "
+    #             #         f"V shape={l.v_cache.shape}, "
+    #             #         f"K slice shape={l.k_cache[s:e].shape}, "
+    #             #         f"V slice shape={l.v_cache[s:e].shape}"
+    #             #     )
+    #             self.update(
+    #                 uid,
+    #                 torch.stack([l.k_cache[s:e] for l in layers]),
+    #                 torch.stack([l.v_cache[s:e] for l in layers]),
+    #             )
         
-        for l in layers:
-            l.reset_kv_cache()
+    #     for l in layers:
+    #         l.reset_kv_cache()
             
 class STU(HammerModule, abc.ABC):
     def cached_forward(
@@ -194,6 +235,7 @@ def _update_kv_cache(
             max_len_right=None,
             offsets_left=kv_caching_offsets,
             offsets_right=delta_offsets,
+            kernel=HammerKernel.TRITON
         )
         v_cache, _ = split_2D_jagged(
             max_seq_len=max_seq_len,
@@ -202,6 +244,7 @@ def _update_kv_cache(
             max_len_right=None,
             offsets_left=kv_caching_offsets,
             offsets_right=delta_offsets,
+            kernel=HammerKernel.TRITON
         )
         if max_kv_caching_len == 0:
             max_kv_caching_len = int(kv_caching_lengths.max().item())
@@ -243,7 +286,8 @@ def _construct_full_kv(
         max_len_left=max_kv_caching_len,
         max_len_right=None,
         offsets_left=kv_caching_offsets,
-        offsets_right=delta_offsets
+        offsets_right=delta_offsets,
+        kernel=HammerKernel.TRITON
     )
     full_v = concat_2D_jagged(
         max_seq_len=max_kv_caching_len + max_delta_len,
@@ -252,7 +296,8 @@ def _construct_full_kv(
         max_len_left=max_kv_caching_len,
         max_len_right=None,
         offsets_left=kv_caching_offsets,
-        offsets_right=delta_offsets
+        offsets_right=delta_offsets,
+        kernel=HammerKernel.TRITON
     )
     full_kv_caching_offsets = kv_caching_offsets + delta_offsets
     return (
@@ -393,6 +438,7 @@ class STULayer(STU):
         num_targets: torch.Tensor,
         max_kv_caching_len: int = 0,
         kv_caching_lengths: Optional[torch.Tensor] = None,
+        kv_out: Optional[list] = None
     ) -> torch.Tensor:
         with record_function("## stu_preprocess_and_attention ##"):
             u, attn_output, k, v = hstu_preprocess_and_attention(
@@ -419,15 +465,26 @@ class STULayer(STU):
                 kernel=self.hammer_kernel(),
             )
 
-        self.update_kv_cache(
-            max_seq_len=max_seq_len,
-            seq_offsets=x_offsets,
-            k=k,
-            v=v,
-            max_kv_caching_len=max_kv_caching_len,
-            kv_caching_lengths=kv_caching_lengths,
+        if kv_out is not None:                                           # 取代原本無條件的 self.update_kv_cache(...)
+            nk, nv, _, _ = _update_kv_cache(
+                max_seq_len=max_seq_len,
+                seq_offsets=x_offsets,
+                k=k,
+                v=v,
+                max_kv_caching_len=max_kv_caching_len,
+                kv_caching_lengths=kv_caching_lengths,
+                orig_k_cache=None, orig_v_cache=None,
+                orig_max_kv_caching_len=0, orig_kv_caching_offsets=None)
+            kv_out.append((nk, nv))
+        else:
+            self.update_kv_cache(
+                max_seq_len=max_seq_len,
+                seq_offsets=x_offsets,
+                k=k,
+                v=v,
+                max_kv_caching_len=max_kv_caching_len,
+                kv_caching_lengths=kv_caching_lengths
         )
-
         with record_function("## stu_compute_output ##"):
             return hstu_compute_output(
                 attn=attn_output,
@@ -456,7 +513,11 @@ class STULayer(STU):
         max_kv_caching_len: int = 0,
         max_delta_len: int = 0,
         kv_caching_lengths: Optional[torch.Tensor] = None,
-        delta_offsets: Optional[torch.Tensor] = None
+        delta_offsets: Optional[torch.Tensor] = None,
+        k_cache: Optional[torch.Tensor] = None,
+        v_cache: Optional[torch.Tensor] = None,
+        kv_caching_offsets: Optional[torch.Tensor] = None,
+        kv_out: Optional[list] = None,
     ) -> torch.Tensor:
         with record_function("## stu_compute_uqvk ##"):
             delta_u, delta_q, delta_k, delta_v = hstu_compute_uqvk(
@@ -471,20 +532,30 @@ class STULayer(STU):
                 uvqk_bias=self._uvqk_beta.to(delta_x.dtype),
                 kernel=self.hammer_kernel(),
             )
-        k, v, max_seq_len, seq_offsets = self.construct_full_kv(
+        k, v, max_seq_len, seq_offsets = _construct_full_kv(
             delta_k=delta_k.flatten(1, 2),
             delta_v=delta_v.flatten(1, 2),
+            k_cache=k_cache,
+            v_cache=v_cache,
+            max_kv_caching_len=max_kv_caching_len,
             max_delta_len=max_delta_len,
+            kv_caching_offsets=kv_caching_offsets,
             delta_offsets=delta_offsets
         )
-        self.update_kv_cache(
-            max_seq_len=max_seq_len,
-            seq_offsets=seq_offsets,
-            k=k,
-            v=v,
-            max_kv_caching_len=max_kv_caching_len,
-            kv_caching_lengths=kv_caching_lengths,
-        )
+        if kv_out is not None:
+            nk, nv, _, _ = _update_kv_cache(
+                max_seq_len=max_seq_len,
+                seq_offsets=seq_offsets,
+                k=k,
+                v=v,
+                max_kv_caching_len=max_kv_caching_len,
+                kv_caching_lengths=kv_caching_lengths,
+                orig_k_cache=None,
+                orig_v_cache=None,
+                orig_max_kv_caching_len=0,
+                orig_kv_caching_offsets=None)
+            kv_out.append((nk, nv))
+            
         k = k.view(-1, self._num_heads, self._attention_dim)
         v = v.view(-1, self._num_heads, self._hidden_dim)
         with record_function("## delta_hstu_mha ##"):
@@ -534,7 +605,7 @@ class STUStack(STU):
         super().__init__(is_inference=is_inference)
         self.kv_cache = kv_cache
         self._stu_layers: torch.nn.ModuleList = torch.nn.ModuleList(modules=stu_list)
-        self._fwd_lock = threading.RLock()
+        # self._fwd_lock = threading.RLock()
 
     def forward(
         self,
@@ -550,23 +621,22 @@ class STUStack(STU):
     ) -> torch.Tensor:
         # print(f'IN STUStack FORWARD')
         # breakpoint()
-        with self._fwd_lock:
-            for layer in self._stu_layers:
-                x = layer(
-                    x=x,
-                    x_lengths=x_lengths,
-                    x_offsets=x_offsets,
-                    max_seq_len=max_seq_len,
-                    num_targets=num_targets,
-                    max_kv_caching_len=max_kv_caching_len,
-                    kv_caching_lengths=kv_caching_lengths,
-                )
-            if user_ids is not None and kv_caching_lengths is not None:
-                self.kv_cache.save(
-                    layers=self._stu_layers,
-                    user_ids=user_ids,
-                    uih_lens=uih_lens
-                )
+        use_cache = user_ids is not None and kv_caching_lengths is not None
+        kv_out = [] if use_cache else None
+        for layer in self._stu_layers:
+            x = layer(
+                x=x,
+                x_lengths=x_lengths,
+                x_offsets=x_offsets,
+                max_seq_len=max_seq_len,
+                num_targets=num_targets,
+                max_kv_caching_len=max_kv_caching_len,
+                kv_caching_lengths=kv_caching_lengths,
+                kv_out=kv_out
+            )
+        if use_cache:
+            self.kv_cache.stash(
+                self.kv_cache.prepare(kv_out, user_ids, uih_lens), [])
         return x
 
     def cached_forward(
@@ -585,28 +655,29 @@ class STUStack(STU):
     ) -> torch.Tensor:
         # print(f'IN STUStack CACHED_FORWARD')
         # breakpoint()
-        with self._fwd_lock:
-            self.kv_cache.load(
-                layers=self._stu_layers,
-                ents=kv_entries,
-                cached_lens=cached_lens,
-                cache_offsets=cache_offsets,
-                max_kv_caching_len=max_kv_caching_len,
-                like=delta_x)
-            
-            for layer in self._stu_layers:
-                delta_x = layer.cached_forward(  # pyre-ignore [29]
-                    delta_x=delta_x,
-                    num_targets=num_targets,
-                    max_kv_caching_len=max_kv_caching_len,
-                    max_delta_len=max_delta_len,
-                    kv_caching_lengths=kv_caching_lengths,
-                    delta_offsets=delta_offsets
-                )
-                
-            self.kv_cache.save(
-                layers=self._stu_layers,
-                user_ids=user_ids,
-                uih_lens=uih_lens
+        kv_out = []
+        for i, layer in enumerate(self._stu_layers):
+            k_cache, v_cache = self.kv_cache.gather(
+                i,
+                kv_entries,
+                cached_lens,
+                delta_x,
+                layer._num_heads * layer._attention_dim,
+                layer._num_heads * layer._hidden_dim
             )
+            
+            delta_x = layer.cached_forward(  # pyre-ignore [29]
+                delta_x=delta_x,
+                num_targets=num_targets,
+                max_kv_caching_len=max_kv_caching_len,
+                max_delta_len=max_delta_len,
+                kv_caching_lengths=kv_caching_lengths,
+                delta_offsets=delta_offsets,
+                k_cache=k_cache,
+                v_cache=v_cache,
+                kv_caching_offsets=cache_offsets,
+                kv_out=kv_out
+            )
+                
+        self.kv_cache.stash(self.kv_cache.prepare(kv_out, user_ids, uih_lens), kv_entries)
         return delta_x

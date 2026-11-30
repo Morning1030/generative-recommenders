@@ -18,7 +18,7 @@
 WORLD_SIZE=1 \
 NSYS_NVTX_PROFILER_REGISTER_ONLY=0 \
 nsys profile \
-  -o profile/dlrmv3_nsys_N0_kvcache \
+  -o profile/dlrmv3_nsys_N0_kvcache_debug \
   --force-overwrite=true \
   -t cuda,nvtx,osrt,cublas,cudnn \
   --cuda-memory-usage=true \

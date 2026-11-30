@@ -18,6 +18,8 @@
 import itertools
 import logging
 from typing import Dict, Optional, Tuple, List
+import os
+
 
 import torch
 from generative_recommenders.common import fx_unwrap_optional_tensor, HammerModule, HammerKernel
@@ -39,6 +41,8 @@ try:
     torch.ops.load_library("//deeplearning/fbgemm/fbgemm_gpu:sparse_ops_cpu")
 except OSError:
     pass
+
+KV_DEBUG = os.environ.get("KV_DEBUG") == "1"
 
 
 @torch.fx.wrap
@@ -366,6 +370,7 @@ class HSTUTransducer(HammerModule):
                 user_ids=user_ids,
                 uih_lens=uih_lens
             )
+        kv.tot += len(user_ids)
 
         (
             max_seq_len,
@@ -388,8 +393,10 @@ class HSTUTransducer(HammerModule):
             num_targets=num_targets,
             seq_payloads=seq_payloads,
         )
-        cache_lengths = seq_lengths - num_targets      # contextual + UIH，不含候選
-
+        kv_cache_lengths = seq_lengths - num_targets      # contextual + UIH，不含候選
+        if KV_DEBUG:
+            assert uih_lens == kv_cache_lengths.tolist()
+            
         encoded_embeddings = self._stu_module(
             max_seq_len=max_seq_len,
             x=seq_embeddings,
@@ -397,7 +404,7 @@ class HSTUTransducer(HammerModule):
             x_offsets=seq_offsets,
             num_targets=num_targets,
             max_kv_caching_len=max_seq_len - max_targets,
-            kv_caching_lengths=cache_lengths,
+            kv_caching_lengths=kv_cache_lengths,
             user_ids=user_ids,
             uih_lens=uih_lens
         )
@@ -459,22 +466,29 @@ class HSTUTransducer(HammerModule):
         kv = self._stu_module.kv_cache
         
         assert len(user_ids) == len(uih_lens)
-        # if KV_DEBUG:
-        assert uih_lens == (seq_lengths - num_targets).tolist()
+        if KV_DEBUG:
+            assert uih_lens == (seq_lengths - num_targets).tolist()
         cached_lens, kv_entries = kv.plan(user_ids, uih_lens)
         prime_offsets = (torch.tensor([0] + list(itertools.accumulate(cached_lens)), dtype=seq_offsets.dtype)
                  .pin_memory().to(seq_offsets.device, non_blocking=True))
         delta_offsets = seq_offsets - prime_offsets            # 每個 user 的 delta = 新增 UIH + 候選
         
+        Lc = sum(cached_lens)
+        L_all = sum(uih_lens) + total_targets                    # = seq_embeddings.shape[0]
+        assert L_all == seq_embeddings.shape[0]                  # 只看 shape，不同步
+        Ld = L_all - Lc
+        
         _, delta_x = split_2D_jagged(
-                    max_seq_len=max_seq_len,
-                    values=seq_embeddings,
-                    max_len_left=None,
-                    max_len_right=None,
-                    offsets_left=prime_offsets,
-                    offsets_right=delta_offsets,
-                    kernel=HammerKernel.TRITON,
-                )
+            max_seq_len=max_seq_len,
+            values=seq_embeddings,
+            total_len_left=Lc,
+            total_len_right=Ld,
+            max_len_left=None,
+            max_len_right=None,
+            offsets_left=prime_offsets,
+            offsets_right=delta_offsets,
+            kernel=HammerKernel.TRITON,
+        )
         
         # print("\n========== Batch Debug ==========")
         # print(f'seq_lengths={seq_lengths}')
@@ -502,6 +516,8 @@ class HSTUTransducer(HammerModule):
         _, delta_timestamps = split_2D_jagged(
             max_seq_len=max_seq_len,
             values=seq_timestamps.unsqueeze(-1),
+            total_len_left=Lc,
+            total_len_right=Ld,
             max_len_left=None,
             max_len_right=None,
             offsets_left=prime_offsets,

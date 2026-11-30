@@ -60,7 +60,7 @@ def concat_2D_jagged(
     max_len_right: Optional[int] = None,
     offsets_left: Optional[torch.Tensor] = None,
     offsets_right: Optional[torch.Tensor] = None,
-    kernel: HammerKernel = HammerKernel.PYTORCH,
+    kernel: HammerKernel = HammerKernel.TRITON,
 ) -> torch.Tensor:
     if torch.jit.is_scripting():
         return pytorch_concat_2D_jagged(
@@ -108,7 +108,7 @@ def split_2D_jagged(
     max_len_right: Optional[int] = None,
     offsets_left: Optional[torch.Tensor] = None,
     offsets_right: Optional[torch.Tensor] = None,
-    kernel: HammerKernel = HammerKernel.PYTORCH,
+    kernel: HammerKernel = HammerKernel.TRITON,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     if torch.jit.is_scripting():
         return pytorch_split_2D_jagged(

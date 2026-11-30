@@ -298,6 +298,13 @@ class DlrmHSTU(HammerModule):
             ),
             LayerNorm(hstu_configs.hstu_transducer_embedding_dim),
         ).apply(init_mlp_weights_optional_bias)
+        
+    def finish_kv_cache(self):
+        if self._use_kv_cache:
+            self._hstu_transducer._stu_module.kv_cache.finish()
+    def clear_kv_cache(self):
+        if self._use_kv_cache:
+            self._hstu_transducer._stu_module.kv_cache.clear()
 
     def _construct_payload(
         self,
