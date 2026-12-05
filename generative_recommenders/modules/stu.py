@@ -62,13 +62,6 @@ class KVCache():
             self._bytes = 0
             self.hit = self.tot = self.evictions = 0
     
-    # def lookup(self, uid):
-    #     with self._lock:
-    #         e = self._dict.get(uid)
-    #         # LRU KV cache
-    #         if e is not None:
-    #             self._dict.move_to_end(uid)
-    #         return e
     def update(self, uid, k, v):
         with self._lock:
             old = self._dict.get(uid)
@@ -128,42 +121,6 @@ class KVCache():
         for uid, k, v in getattr(self._tls, "pending", []):
             self.update(uid, k, v)
         self._tls.pending, self._tls.held = [], []
-        
-    # def load(self, layers, ents, cached_lens, cache_offsets, max_kv_caching_len, like):
-    #     for i, l in enumerate(layers):
-    #         # user_id, k, layer i, up to cached_len of this request
-    #         k = [e[0][i, :c] for e, c in zip(ents, cached_lens) if c]
-    #         v = [e[1][i, :c] for e, c in zip(ents, cached_lens) if c]
-    #         l.k_cache = torch.cat(k) if k else like.new_empty((0, l._num_heads * l._attention_dim))
-    #         l.v_cache = torch.cat(v) if v else like.new_empty((0, l._num_heads * l._hidden_dim))
-    #         l.kv_caching_offsets = cache_offsets
-    #         l.max_kv_caching_len = max_kv_caching_len
-        
-            
-    # def save(self, layers, user_ids, uih_lens):
-    #     lens = uih_lens
-    #     offs = [0]
-    #     for n in lens:
-    #         offs.append(offs[-1] + n)
-    #     for i, uid in enumerate(user_ids):
-    #         if lens[i] > self.length(uid):
-    #             s, e = offs[i], offs[i + 1]
-    #             # for j, l in enumerate(layers):
-    #             #     print(
-    #             #         f"\n[KVCache Save] user={uid}, layer={j}, start={s}, end={e},"
-    #             #         f"K shape={l.k_cache.shape}, "
-    #             #         f"V shape={l.v_cache.shape}, "
-    #             #         f"K slice shape={l.k_cache[s:e].shape}, "
-    #             #         f"V slice shape={l.v_cache[s:e].shape}"
-    #             #     )
-    #             self.update(
-    #                 uid,
-    #                 torch.stack([l.k_cache[s:e] for l in layers]),
-    #                 torch.stack([l.v_cache[s:e] for l in layers]),
-    #             )
-        
-    #     for l in layers:
-    #         l.reset_kv_cache()
             
 class STU(HammerModule, abc.ABC):
     def cached_forward(
