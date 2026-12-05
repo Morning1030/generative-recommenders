@@ -16,6 +16,9 @@
 #     --dataset sampled-streaming-100b
 
 WORLD_SIZE=1 \
+MALLOC_MMAP_MAX_=0 \
+MALLOC_TRIM_THRESHOLD_=4294967296 \
+MALLOC_ARENA_MAX=1 \
 NSYS_NVTX_PROFILER_REGISTER_ONLY=0 \
 nsys profile \
   -o profile/dlrmv3_nsys_N0_kvcache_debug \

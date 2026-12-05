@@ -17,7 +17,7 @@
 # pyre-strict
 import itertools
 import logging
-from typing import Dict, Optional, Tuple, List
+from typing import Any, Dict, Optional, Tuple, List
 import os
 
 
@@ -43,6 +43,7 @@ except OSError:
     pass
 
 KV_DEBUG = os.environ.get("KV_DEBUG") == "1"
+TRIM = os.environ.get("KV_TRIM", "1") == "1"
 
 
 @torch.fx.wrap
@@ -348,15 +349,16 @@ class HSTUTransducer(HammerModule):
             num_targets: torch.Tensor,
             seq_payloads: Dict[str, torch.Tensor],
             user_ids: Optional[List[int]] = None,
-            uih_lens_cpu: Optional[List[int]] = None
+            kv_plan: Optional[Dict[str, Any]] = None,
+            num_candidates_cpu: Optional[List[int]] = None,
         ) -> Tuple[
             torch.Tensor,
             Optional[torch.Tensor],
         ]:
         assert len(user_ids) == seq_lengths.numel()
-        uih_lens = [n + 1 for n in uih_lens_cpu]
-        kv = self._stu_module.kv_cache
-        if any(kv.length(u) for u in user_ids):
+        uih_lens = kv_plan["uih_lens"]
+        full_lens = [u + c for u, c in zip(uih_lens, num_candidates_cpu)]
+        if any(kv_plan["cached_lens"]):
             return self.cached_forward(
                 max_uih_len=max_uih_len,
                 max_targets=max_targets,
@@ -368,9 +370,9 @@ class HSTUTransducer(HammerModule):
                 num_targets=num_targets,
                 seq_payloads=seq_payloads,
                 user_ids=user_ids,
-                uih_lens=uih_lens
+                kv_plan=kv_plan,
+                num_candidates_cpu=num_candidates_cpu
             )
-        kv.tot += len(user_ids)
 
         (
             max_seq_len,
@@ -396,6 +398,8 @@ class HSTUTransducer(HammerModule):
         kv_cache_lengths = seq_lengths - num_targets      # contextual + UIH，不含候選
         if KV_DEBUG:
             assert uih_lens == kv_cache_lengths.tolist()
+            assert full_lens == seq_lengths.tolist()
+            
             
         encoded_embeddings = self._stu_module(
             max_seq_len=max_seq_len,
@@ -406,10 +410,10 @@ class HSTUTransducer(HammerModule):
             max_kv_caching_len=max_seq_len - max_targets,
             kv_caching_lengths=kv_cache_lengths,
             user_ids=user_ids,
-            uih_lens=uih_lens
+            uih_lens=uih_lens,
+            full_lens=full_lens
         )
 
-        # 輸出是完整序列，後處理和原本 forward 完全相同
         encoded_embeddings, encoded_candidate_embeddings = self._postprocess(
             max_seq_len=max_seq_len,
             max_uih_len=max_uih_len,
@@ -436,7 +440,8 @@ class HSTUTransducer(HammerModule):
         num_targets: torch.Tensor,
         seq_payloads: Dict[str, torch.Tensor],
         user_ids: Optional[List[int]] = None,
-        uih_lens: Optional[List[int]] = None
+        kv_plan: Optional[Dict[str, Any]] = None,
+        num_candidates_cpu=None
     ) -> Tuple[
         torch.Tensor,
         Optional[torch.Tensor],
@@ -462,33 +467,28 @@ class HSTUTransducer(HammerModule):
             num_targets=num_targets,
             seq_payloads=seq_payloads,
         )
-        
-        kv = self._stu_module.kv_cache
-        
-        assert len(user_ids) == len(uih_lens)
+        cached_lens, kv_entries, uih_lens = kv_plan["cached_lens"], kv_plan["entries"], kv_plan["uih_lens"]
+        full_lens = [u + c for u, c in zip(uih_lens, num_candidates_cpu)]        
+        delta_lens = [f - c for f, c in zip(full_lens, cached_lens)]
+        pre_lens = ([d + (1 if c else 0) for d, c in zip(delta_lens, cached_lens)]   # 裁短後 _preprocess 的序列長度
+                if TRIM else full_lens)
+        assert sum(pre_lens) == seq_embeddings.shape[0]                         # 只看 shape，不同步
         if KV_DEBUG:
-            assert uih_lens == (seq_lengths - num_targets).tolist()
-        cached_lens, kv_entries = kv.plan(user_ids, uih_lens)
-        prime_offsets = (torch.tensor([0] + list(itertools.accumulate(cached_lens)), dtype=seq_offsets.dtype)
-                 .pin_memory().to(seq_offsets.device, non_blocking=True))
-        delta_offsets = seq_offsets - prime_offsets            # 每個 user 的 delta = 新增 UIH + 候選
+            assert pre_lens == seq_lengths.tolist()
         
-        Lc = sum(cached_lens)
-        L_all = sum(uih_lens) + total_targets                    # = seq_embeddings.shape[0]
-        assert L_all == seq_embeddings.shape[0]                  # 只看 shape，不同步
-        Ld = L_all - Lc
-        
-        _, delta_x = split_2D_jagged(
-            max_seq_len=max_seq_len,
-            values=seq_embeddings,
-            total_len_left=Lc,
-            total_len_right=Ld,
-            max_len_left=None,
-            max_len_right=None,
-            offsets_left=prime_offsets,
-            offsets_right=delta_offsets,
-            kernel=HammerKernel.TRITON,
-        )
+        xs = torch.split(seq_embeddings, pre_lens)
+        ts = torch.split(seq_timestamps, pre_lens)
+        skip = [1 if c else 0 for c in cached_lens] if TRIM else cached_lens    # hit 的 user：丟掉多補的 contextual；未裁剪：丟掉 cached 前綴
+        delta_x = torch.cat([x[s:] for x, s in zip(xs, skip)])
+        delta_timestamps = torch.cat([t[s:] for t, s in zip(ts, skip)])
+
+        off_dt, dev = seq_offsets.dtype, seq_offsets.device
+        def _t(lst, dt):
+            return torch.tensor(lst, dtype=dt).pin_memory().to(dev, non_blocking=True)
+        prime_offsets = _t([0] + list(itertools.accumulate(cached_lens)), off_dt)
+        delta_offsets = _t([0] + list(itertools.accumulate(delta_lens)), off_dt)
+        kv_caching_lengths = _t(uih_lens, seq_lengths.dtype)                  # 完整的 contextual + UIH 長度
+        max_full_len, max_delta_len = max(full_lens), max(delta_lens)
         
         # print("\n========== Batch Debug ==========")
         # print(f'seq_lengths={seq_lengths}')
@@ -501,37 +501,24 @@ class HSTUTransducer(HammerModule):
         encoded_embeddings = self._stu_module.cached_forward(
             delta_x=delta_x,
             num_targets=num_targets,
-            max_kv_caching_len=max_seq_len - max_targets,
-            max_delta_len=max_seq_len, # =max_uih_len + max_targets,
-            kv_caching_lengths=seq_lengths - num_targets,
+            max_kv_caching_len=max_full_len - max_targets,
+            max_delta_len=max_delta_len, # =max_uih_len + max_targets,
+            kv_caching_lengths=kv_caching_lengths,
             delta_offsets=delta_offsets,
             user_ids=user_ids,
             cached_lens=cached_lens,
             cache_offsets=prime_offsets,
             kv_entries=kv_entries,
-            uih_lens=uih_lens
+            uih_lens=uih_lens,
+            full_lens=full_lens
         )
-        
-
-        _, delta_timestamps = split_2D_jagged(
-            max_seq_len=max_seq_len,
-            values=seq_timestamps.unsqueeze(-1),
-            total_len_left=Lc,
-            total_len_right=Ld,
-            max_len_left=None,
-            max_len_right=None,
-            offsets_left=prime_offsets,
-            offsets_right=delta_offsets,
-            kernel=HammerKernel.TRITON,
-        )
-        delta_timestamps = delta_timestamps.squeeze(-1)
-        delta_total_uih_len = encoded_embeddings.shape[0] - total_targets
+        delta_uih = [d - t for d, t in zip(delta_lens, num_candidates_cpu)]
 
         encoded_embeddings, encoded_candidate_embeddings = self._postprocess(
-            max_seq_len=max_seq_len,
+            max_seq_len=max_delta_len,
             max_uih_len=max_uih_len,
             max_targets=max_targets,
-            total_uih_len=delta_total_uih_len,
+            total_uih_len=sum(delta_uih),
             total_targets=total_targets,
             seq_lengths=delta_offsets[1:] - delta_offsets[:-1],
             seq_embeddings=encoded_embeddings,

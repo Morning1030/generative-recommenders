@@ -108,14 +108,14 @@ class KVCache():
         return (torch.cat(k) if k else like.new_empty((0, dk)),
                 torch.cat(v) if v else like.new_empty((0, dv)))
 
-    def prepare(self, kv_out, user_ids, uih_lens):          # 只做 stack，不放進字典
+    def prepare(self, kv_out, user_ids, uih_lens, full_lens):          # 只做 stack，不放進字典
         offs = [0]
-        for n in uih_lens:
+        for n in full_lens:
             offs.append(offs[-1] + n)
         pending = []
         for i, uid in enumerate(user_ids):
             if uih_lens[i] > self.length(uid):
-                s, e = offs[i], offs[i + 1]
+                s, e = offs[i], offs[i] + uih_lens[i]
                 pending.append((uid,
                                 torch.stack([k[s:e] for k, _ in kv_out]),
                                 torch.stack([v[s:e] for _, v in kv_out])))
@@ -465,17 +465,20 @@ class STULayer(STU):
                 kernel=self.hammer_kernel(),
             )
 
-        if kv_out is not None:                                           # 取代原本無條件的 self.update_kv_cache(...)
-            nk, nv, _, _ = _update_kv_cache(
-                max_seq_len=max_seq_len,
-                seq_offsets=x_offsets,
-                k=k,
-                v=v,
-                max_kv_caching_len=max_kv_caching_len,
-                kv_caching_lengths=kv_caching_lengths,
-                orig_k_cache=None, orig_v_cache=None,
-                orig_max_kv_caching_len=0, orig_kv_caching_offsets=None)
-            kv_out.append((nk, nv))
+        if kv_out is not None:
+            # nk, nv, _, _ = _update_kv_cache(
+            #     max_seq_len=max_seq_len,
+            #     seq_offsets=x_offsets,
+            #     k=k,
+            #     v=v,
+            #     max_kv_caching_len=max_kv_caching_len,
+            #     kv_caching_lengths=kv_caching_lengths,
+            #     orig_k_cache=None, orig_v_cache=None,
+            #     orig_max_kv_caching_len=0, orig_kv_caching_offsets=None)
+            kv_out.append((
+                k.flatten(1, 2) if k.dim() == 3 else k,
+                v.flatten(1, 2) if v.dim() == 3 else v,
+            ))
         else:
             self.update_kv_cache(
                 max_seq_len=max_seq_len,
@@ -543,18 +546,18 @@ class STULayer(STU):
             delta_offsets=delta_offsets
         )
         if kv_out is not None:
-            nk, nv, _, _ = _update_kv_cache(
-                max_seq_len=max_seq_len,
-                seq_offsets=seq_offsets,
-                k=k,
-                v=v,
-                max_kv_caching_len=max_kv_caching_len,
-                kv_caching_lengths=kv_caching_lengths,
-                orig_k_cache=None,
-                orig_v_cache=None,
-                orig_max_kv_caching_len=0,
-                orig_kv_caching_offsets=None)
-            kv_out.append((nk, nv))
+            # nk, nv, _, _ = _update_kv_cache(
+            #     max_seq_len=max_seq_len,
+            #     seq_offsets=seq_offsets,
+            #     k=k,
+            #     v=v,
+            #     max_kv_caching_len=max_kv_caching_len,
+            #     kv_caching_lengths=kv_caching_lengths,
+            #     orig_k_cache=None,
+            #     orig_v_cache=None,
+            #     orig_max_kv_caching_len=0,
+            #     orig_kv_caching_offsets=None)
+            kv_out.append((k, v))
             
         k = k.view(-1, self._num_heads, self._attention_dim)
         v = v.view(-1, self._num_heads, self._hidden_dim)
@@ -617,7 +620,8 @@ class STUStack(STU):
         max_kv_caching_len: int = 0,
         kv_caching_lengths: Optional[torch.Tensor] = None,
         user_ids: Optional[List[int]] = None,
-        uih_lens=None
+        uih_lens=None,
+        full_lens=None
     ) -> torch.Tensor:
         # print(f'IN STUStack FORWARD')
         # breakpoint()
@@ -636,7 +640,7 @@ class STUStack(STU):
             )
         if use_cache:
             self.kv_cache.stash(
-                self.kv_cache.prepare(kv_out, user_ids, uih_lens), [])
+                self.kv_cache.prepare(kv_out, user_ids, uih_lens, full_lens), [])
         return x
 
     def cached_forward(
@@ -652,6 +656,7 @@ class STUStack(STU):
         cache_offsets=None,
         kv_entries=None,
         uih_lens=None,
+        full_lens=None
     ) -> torch.Tensor:
         # print(f'IN STUStack CACHED_FORWARD')
         # breakpoint()
@@ -679,5 +684,5 @@ class STUStack(STU):
                 kv_out=kv_out
             )
                 
-        self.kv_cache.stash(self.kv_cache.prepare(kv_out, user_ids, uih_lens), kv_entries)
+        self.kv_cache.stash(self.kv_cache.prepare(kv_out, user_ids, uih_lens, full_lens), kv_entries)
         return delta_x

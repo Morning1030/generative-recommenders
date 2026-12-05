@@ -25,7 +25,7 @@ import os
 import time
 import uuid
 from threading import Event
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import torch
 import torch.multiprocessing as mp
@@ -53,6 +53,7 @@ from torchrec.sparse.tensor_dict import maybe_td_to_kjt
 from torchrec.test_utils import get_free_port
 
 logger: logging.Logger = logging.getLogger(__name__)
+SKIP_KEYS = {"user_id", "dummy_query_time"}
 
 
 class HSTUModelFamily:
@@ -144,6 +145,20 @@ class HSTUModelFamily:
             if samples is None:
                 self.dense.predict(None, None, 0, None, 0, None)
                 return None
+            
+            kv = self.dense.get_kv_cache()
+            kv_plan = None
+            if kv is not None:
+                uk = samples.uih_features_kjt
+                user_ids = uk["user_id"].values().tolist()
+                tok_key = next(k for k in uk.keys() if k not in SKIP_KEYS)
+                uih_lens = [n + 1 for n in uk[tok_key].lengths().tolist()]     # +1 是 contextual token
+                cached_lens, entries = kv.plan(user_ids, uih_lens)
+                drop = [max(c - 1, 0) for c in cached_lens]                    # 要丟的 UIH item 數（contextual 不是 item）
+                if any(drop):
+                    samples.uih_features_kjt = trim_uih_kjt(uk, drop, SKIP_KEYS)
+                kv_plan = {"cached_lens": cached_lens, "entries": entries, "uih_lens":uih_lens}
+                
             (
                 seq_embeddings,
                 payload_features,
@@ -155,7 +170,7 @@ class HSTUModelFamily:
                 user_ids
             ) = self.sparse.predict(samples)
             
-            uih_lens_cpu = uih_seq_lengths.tolist()
+            num_candidates_cpu = num_candidates.tolist()
             
             # ===== Debug batch information =====
             # print("\n========== Batch Debug ==========")
@@ -207,7 +222,8 @@ class HSTUModelFamily:
                     max_num_candidates,
                     num_candidates,
                     user_ids,
-                    uih_lens_cpu
+                    kv_plan,
+                    num_candidates_cpu
                 )
                 (  # pyre-ignore [23]
                     mt_target_preds,
@@ -265,6 +281,20 @@ def ec_patched_forward_wo_embedding_copy(
             )
     return feature_embeddings
 
+def trim_uih_kjt(kjt, drop, skip):
+    d = kjt.to_dict()
+    drop_t = torch.tensor(drop, dtype=torch.long)
+    vals_out, lens_out = [], []
+    for key in kjt.keys():
+        vals, lens = d[key].values(), d[key].lengths()
+        if key in skip:
+            vals_out.append(vals); lens_out.append(lens); continue
+        l = lens.long()
+        starts = torch.cumsum(l, 0) - l
+        pos = torch.arange(vals.numel()) - torch.repeat_interleave(starts, l)
+        keep = pos >= torch.repeat_interleave(drop_t, l)         # 每個 sample 丟掉前 drop 個
+        vals_out.append(vals[keep]); lens_out.append((l - drop_t).to(lens.dtype))
+    return KeyedJaggedTensor(keys=kjt.keys(), values=torch.cat(vals_out), lengths=torch.cat(lens_out))
 
 class ModelFamilySparseDist:
     """
@@ -715,7 +745,8 @@ class ModelFamilyDenseSingleWorker:
         max_num_candidates: int,
         num_candidates: Optional[torch.Tensor],
         user_ids: Optional[List[int]],
-        uih_lens_cpu: Optional[List[int]] = None
+        kv_plan: Optional[Dict[str, Any]] = None,
+        num_candidates_cpu: Optional[List[int]] = None,
     ) -> Optional[
         Tuple[
             torch.Tensor,
@@ -780,7 +811,8 @@ class ModelFamilyDenseSingleWorker:
                     max_num_candidates=max_num_candidates,
                     num_candidates=num_candidates,
                     user_ids=user_ids,
-                    uih_lens_cpu=uih_lens_cpu
+                    kv_plan=kv_plan,
+                    num_candidates_cpu=num_candidates_cpu
                 )
             finally:
                 torch.cuda.nvtx.range_pop()
@@ -802,6 +834,8 @@ class ModelFamilyDenseSingleWorker:
                 return mt_target_preds, mt_target_labels, mt_target_weights, dt_dense
             finally:
                 torch.cuda.nvtx.range_pop()
+    def get_kv_cache(self):
+        return self.model._hstu_transducer._stu_module.kv_cache
 
 
     
