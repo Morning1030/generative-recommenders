@@ -21,7 +21,7 @@ MALLOC_TRIM_THRESHOLD_=4294967296 \
 MALLOC_ARENA_MAX=1 \
 NSYS_NVTX_PROFILER_REGISTER_ONLY=0 \
 nsys profile \
-  -o profile/dlrmv3_nsys_N0_kvcache_debug \
+  -o profile/dlrmv3_nsys_N0_kvcache_offload \
   --force-overwrite=true \
   -t cuda,nvtx,osrt,cublas,cudnn \
   --cuda-memory-usage=true \

@@ -17,7 +17,7 @@
 # pyre-strict
 import abc
 import threading
-from collections import OrderedDict
+from collections import OrderedDict, defaultdict
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
 
@@ -41,61 +41,190 @@ except OSError:
 
 
 class KVCache():
-    def __init__(self, max_bytes: int):
-        self._dict, self._bytes, self._max_bytes = OrderedDict(), 0, max_bytes
+    def __init__(self, max_bytes: int, offload: bool = True, device="cuda"):
+        self._gpu = OrderedDict()
+        self._cpu = {}
+        self._bytes = 0
+        self._max_bytes = max_bytes
         self._lock = threading.Lock()
         self._tls = threading.local()
         self.hit = self.tot = self.evictions = 0
+        self.cpu_hit = self.demotions = self.promotions = 0
+        
+        self._offload = offload
+        if offload:
+            self._d2h = torch.cuda.Stream(device=device)
+            self._h2d = torch.cuda.Stream(device=device)
+        self._pool = defaultdict(list)   # (shape, dtype) -> [pinned tensors]
+        self._draining = []              # (event, k_gpu, v_gpu): D2H 還在跑，保住 GPU tensor
+        self._returning = []             # (event, kc, vc): H2D 還在跑，結束後 pinned 還給 pool
+        self._ready = {}
+
     
     @staticmethod
     def _nbytes(e):
         # bytes of a entry = number of elements * bytes per element * 2
         return e[0].numel() * e[0].element_size() * 2
     
+    def _pin_alloc(self, like):
+        return torch.empty(like.shape, dtype=like.dtype, pin_memory=True)
+
+    def _pin_free(self, t):
+        pass   # 交給 PyTorch 的 host allocator 回收
+    # def _pin_alloc(self, like):
+    #     key = (tuple(like.shape), like.dtype)
+    #     lst = self._pool[key]
+    #     return lst.pop() if lst else torch.empty(like.shape, dtype=like.dtype, pin_memory=True)
+
+    # def _pin_free(self, t):
+    #     self._pool[(tuple(t.shape), t.dtype)].append(t)
+    
+    def _reap(self):                     # 在 lock 內呼叫
+        if self._draining:
+            self._draining = [x for x in self._draining if not x[0].query()]
+        if self._returning:
+            keep = []
+            for ev, kc, vc in self._returning:
+                if ev.query():
+                    self._pin_free(kc); self._pin_free(vc)
+                else:
+                    keep.append((ev, kc, vc))
+            self._returning = keep
+    
     def length(self, uid):
-        e = self._dict.get(uid)
+        e = self._gpu.get(uid)
+        if e is None:
+            # in cpu
+            e = self._cpu.get(uid)
         return e[0].shape[1] if e is not None else 0 # the shape[1] of k
     
     def clear(self):
         with self._lock:
-            self._dict.clear()
+            if self._offload:
+                torch.cuda.synchronize()
+            self._gpu.clear()
+            self._cpu.clear()
+            self._draining.clear()
+            self._returning.clear()
             self._bytes = 0
             self.hit = self.tot = self.evictions = 0
+            self.cpu_hit = self.demotions = self.promotions = 0
+                
+    def _demote(self, uid, k, v):
+        self.evictions += 1
+        if not self._offload:
+            return
+        kc, vc = self._pin_alloc(k), self._pin_alloc(v)     # alloc pin memory space for k and v on cpu
+        # self._d2h.wait_stream(torch.cuda.current_stream())  # wait until d2h stream is done
+        ev_ready = self._ready.pop(uid, None)
+        if ev_ready is not None:
+            self._d2h.wait_event(ev_ready)
+        with torch.cuda.stream(self._d2h):
+            kc.copy_(k, non_blocking=True)
+            vc.copy_(v, non_blocking=True)
+            ev = torch.cuda.Event(); ev.record(self._d2h)
+        self._draining.append((ev, k, v))                   # 保住 GPU tensor 直到 D2H 完成
+        self._cpu[uid] = (kc, vc, ev)
+        self.demotions += 1
+        
+    def evict(self):
+        torch.cuda.nvtx.range_push("demote kv")
+        try:
+            with self._lock:
+                self._reap()
+                self._evict_gpu()
+        finally:
+            torch.cuda.nvtx.range_pop()
+            
+            
+    def _evict_gpu(self):                # 在 lock 內呼叫
+        while self._bytes > self._max_bytes and len(self._gpu) > 1:
+            u, e = self._gpu.popitem(last=False)    # pop out uid, (k, v)
+            self._bytes -= self._nbytes(e)
+            self._demote(u, *e)
+            # print("pop kv_cache")
     
     def update(self, uid, k, v):
         with self._lock:
-            old = self._dict.get(uid)
+            self._reap()
+            old = self._gpu.get(uid)
             if old is not None:
                 if old[0].shape[1] >= k.shape[1]:
                     return
                 self._bytes -= self._nbytes(old)
-            self._dict[uid] = (k, v)
-            self._dict.move_to_end(uid)
+            self._ready.pop(uid, None)
+            c = self._cpu.get(uid)
+            if c is not None:
+                if c[0].shape[1] >= k.shape[1]:
+                        return
+                del self._cpu[uid]
+                c[2].synchronize()       # 確保 D2H 完成才能把 buffer 還給 pool
+                self._pin_free(c[0]); self._pin_free(c[1])
+
+            self._gpu[uid] = (k, v)
+            self._gpu.move_to_end(uid)
             self._bytes += self._nbytes((k, v))
-            while self._bytes > self._max_bytes and len(self._dict) > 1:
-                # print("pop kv cache")
-                _, ev = self._dict.popitem(last=False)
-                self._bytes -= self._nbytes(ev)
-                self.evictions += 1
+            # self._evict_gpu()
+            
+    def _promote(self, uid):             # 在 lock 內呼叫，回傳 GPU entry
+        # print(f"transfter kv cache of user {uid}")
+        kc, vc, ev = self._cpu.pop(uid)
+        cur = torch.cuda.current_stream()
+        self._h2d.wait_event(ev)         # D2H 若還沒完成要等
+        with torch.cuda.stream(self._h2d):
+            k = torch.empty(kc.shape, dtype=kc.dtype, device="cuda")
+            v = torch.empty(vc.shape, dtype=vc.dtype, device="cuda")
+            k.copy_(kc, non_blocking=True)
+            v.copy_(vc, non_blocking=True)
+            ev2 = torch.cuda.Event(); ev2.record(self._h2d)
+        k.record_stream(cur); v.record_stream(cur)
+        self._returning.append((ev2, kc, vc))
+        self._tls.wait_ev = ev2
+        self._ready[uid] = ev2
+        self.promotions += 1
+        
+        return (k, v)
                 
     def plan(self, user_ids, uih_lens):
+        self._tls.plan_stream = torch.cuda.current_stream()
         ents, cached = [], []
+        self._tls.wait_ev = None
         with self._lock:
-            for u, n in zip(user_ids, uih_lens):
-                e = self._dict.get(u)               # e would be a tuple of (k, v)
-                if e is not None:
-                    self._dict.move_to_end(u)
-                    ents.append(e)
-                    cached.append(min(e[0].shape[1], n))
-                else:
-                    ents.append(None)
-                    cached.append(0)
+            self._reap()
+            n_cpu = 0
+            torch.cuda.nvtx.range_push("promote kv")
+            try:
+                for u, n in zip(user_ids, uih_lens):
+                    e = self._gpu.get(u)               # e would be a tuple of (k, v)
+                    if e is None and u in self._cpu:
+                        e = self._promote(u)
+                        self._gpu[u] = e
+                        self._bytes += self._nbytes(e)
+                        n_cpu += 1
+                    if e is not None:
+                        self._gpu.move_to_end(u)
+                        ents.append(e)
+                        cached.append(min(e[0].shape[1], n))
+                    else:
+                        ents.append(None)
+                        cached.append(0)
+            finally:
+                torch.cuda.nvtx.range_pop()
+            # torch.cuda.nvtx.range_push("demote kv")
+            # try:
+            #     self._evict_gpu()
+            # finally:
+            #    torch.cuda.nvtx.range_pop()
             self.hit += sum(1 for c in cached if c)
+            self.cpu_hit += n_cpu
             self.tot += len(cached)
-            
-        return cached, ents
 
+        if self._tls.wait_ev is not None:
+            torch.cuda.current_stream().wait_event(self._tls.wait_ev)
+        return cached, ents
+    
     def gather(self, i, ents, cached_lens, like, dk, dv):   # 取代 load()，不碰 layer
+        assert torch.cuda.current_stream() == self._tls.plan_stream
         k = [e[0][i, :c] for e, c in zip(ents, cached_lens) if c]
         v = [e[1][i, :c] for e, c in zip(ents, cached_lens) if c]
         return (torch.cat(k) if k else like.new_empty((0, dk)),

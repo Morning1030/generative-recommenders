@@ -147,13 +147,20 @@ class HSTUModelFamily:
                 return None
             
             kv = self.dense.get_kv_cache()
+            # print(kv.hit, kv.tot, kv.cpu_hit, kv.demotions, kv.promotions, len(kv._cpu))
             kv_plan = None
             if kv is not None:
                 uk = samples.uih_features_kjt
                 user_ids = uk["user_id"].values().tolist()
                 tok_key = next(k for k in uk.keys() if k not in SKIP_KEYS)
                 uih_lens = [n + 1 for n in uk[tok_key].lengths().tolist()]     # +1 是 contextual token
-                cached_lens, entries = kv.plan(user_ids, uih_lens)
+                
+                torch.cuda.nvtx.range_push("plan kv")
+                try:
+                    cached_lens, entries = kv.plan(user_ids, uih_lens)
+                finally:
+                    torch.cuda.nvtx.range_pop()
+                
                 drop = [max(c - 1, 0) for c in cached_lens]                    # 要丟的 UIH item 數（contextual 不是 item）
                 if any(drop):
                     samples.uih_features_kjt = trim_uih_kjt(uk, drop, SKIP_KEYS)
@@ -807,6 +814,8 @@ class ModelFamilyDenseSingleWorker:
                 )
             finally:
                 torch.cuda.nvtx.range_pop()
+            
+            self.model._hstu_transducer._stu_module.kv_cache.evict()
             assert mt_target_preds is not None
             torch.cuda.nvtx.range_push("Wait GPU")
             try:
