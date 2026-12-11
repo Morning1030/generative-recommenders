@@ -745,6 +745,7 @@ def run(
                 sample: Union[Samples, List[Samples]] = ds.get_samples(warmup_ids)
                 if isinstance(sample, Samples):
                     model_family.predict(sample)
+                    model_family.dense.model.clear_kv_cache()
                 else:
                     for s in sample:
                         torch.cuda.synchronize()
@@ -774,6 +775,14 @@ def run(
         for h in logger.handlers:
             h.flush()
         logger.info("Model forward warmup done")
+        s = torch.cuda.memory_stats()
+        print("cuda_memory_stats", s["num_alloc_retries"], s["num_device_alloc"], s["num_device_free"],
+        torch.cuda.max_memory_reserved() / 2**30)
+        print("cuda_memory_stats", s["reserved_bytes.all.current"], s["allocated_bytes.all.current"],
+            s["inactive_split_bytes.all.current"], s["num_sync_all_streams"], s["oversize_segments.current"])
+        print("cuda_memory_stats", s["allocated_bytes.all.peak"], s["reserved_bytes.all.peak"])
+        # torch.cuda.reset_accumulated_memory_stats()
+        
 
         count = int(
             ds.get_item_count() * dataset_percentage
@@ -899,6 +908,13 @@ def run(
     finally:
         torch.cuda.nvtx.range_pop()
         torch.cuda.profiler.stop()
+    
+    s = torch.cuda.memory_stats()
+    print("cuda_memory_stats", s["num_alloc_retries"], s["num_device_alloc"], s["num_device_free"],
+      torch.cuda.max_memory_reserved() / 2**30)
+    print("cuda_memory_stats", s["reserved_bytes.all.current"], s["allocated_bytes.all.current"],
+            s["inactive_split_bytes.all.current"], s["num_sync_all_streams"], s["oversize_segments.current"])
+    print("cuda_memory_stats", s["allocated_bytes.all.peak"], s["reserved_bytes.all.peak"])
 
 
 def main() -> None:

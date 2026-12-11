@@ -148,6 +148,8 @@ class HSTUModelFamily:
             
             kv = self.dense.get_kv_cache()
             # print(kv.hit, kv.tot, kv.cpu_hit, kv.demotions, kv.promotions, len(kv._cpu))
+            # print(kv.stats())
+            # print(dict(sorted(kv.len_hist.items())))
             kv_plan = None
             if kv is not None:
                 uk = samples.uih_features_kjt
@@ -161,10 +163,18 @@ class HSTUModelFamily:
                 finally:
                     torch.cuda.nvtx.range_pop()
                 
-                drop = [max(c - 1, 0) for c in cached_lens]                    # 要丟的 UIH item 數（contextual 不是 item）
-                if any(drop):
-                    samples.uih_features_kjt = trim_uih_kjt(uk, drop, SKIP_KEYS)
-                kv_plan = {"cached_lens": cached_lens, "entries": entries, "uih_lens":uih_lens}
+                torch.cuda.nvtx.range_push("trim sequence")
+                try:
+                    drop = [max(c - 1, 0) for c in cached_lens]                    # 要丟的 UIH item 數（contextual 不是 item）
+                    if any(drop):
+                        samples.uih_features_kjt = trim_uih_kjt(uk, drop, SKIP_KEYS)
+                finally:
+                    torch.cuda.nvtx.range_pop()
+                torch.cuda.nvtx.range_push("create kv plan dict")
+                try:
+                    kv_plan = {"cached_lens": cached_lens, "entries": entries, "uih_lens":uih_lens}
+                finally:
+                    torch.cuda.nvtx.range_pop()
                 
                 # print("\n========== Batch Debug ==========")
                 # print(f"uk_keys: {uk.keys()}")
@@ -185,7 +195,7 @@ class HSTUModelFamily:
             ) = self.sparse.predict(samples)
                         
             num_candidates_cpu = num_candidates.tolist()
-            uih_seq_lengths_cpu = uih_seq_lengths.tolist()
+            # uih_seq_lengths_cpu = uih_seq_lengths.tolist()
             # print(f"num_candidates: {num_candidates_cpu}")
             # print(f"uih_seq_lengths: {uih_seq_lengths_cpu}")
             # print("item_ids in seq_emb:", seq_embeddings['item_id'].lengths.tolist())
@@ -792,6 +802,15 @@ class ModelFamilyDenseSingleWorker:
             finally:
                 torch.cuda.nvtx.range_pop()
             assert self.model is not None
+            
+            torch.cuda.nvtx.range_push("promotion")
+            try:
+                kv = self.get_kv_cache()
+                if kv is not None:
+                    kv.launch_promotes()
+            finally:
+                torch.cuda.nvtx.range_pop()
+                
             torch.cuda.nvtx.range_push("dense forward")
             try:
                 (
@@ -815,7 +834,12 @@ class ModelFamilyDenseSingleWorker:
             finally:
                 torch.cuda.nvtx.range_pop()
             
-            self.model._hstu_transducer._stu_module.kv_cache.evict()
+            torch.cuda.nvtx.range_push("demotion evict")
+            try:
+                self.model._hstu_transducer._stu_module.kv_cache.evict()
+            finally:
+                torch.cuda.nvtx.range_pop()
+                
             assert mt_target_preds is not None
             torch.cuda.nvtx.range_push("Wait GPU")
             try:

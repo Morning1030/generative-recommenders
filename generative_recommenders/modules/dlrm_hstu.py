@@ -218,33 +218,33 @@ class DlrmHSTU(HammerModule):
             postprocessor = None
 
         # construct HSTU
-        stu_module: STU = STUStack(
-            stu_list=[
-                STULayer(
-                    config=STULayerConfig(
-                        embedding_dim=hstu_configs.hstu_transducer_embedding_dim,
-                        num_heads=hstu_configs.hstu_num_heads,
-                        hidden_dim=hstu_configs.hstu_attn_linear_dim,
-                        attention_dim=hstu_configs.hstu_attn_qk_dim,
-                        output_dropout_ratio=hstu_configs.hstu_linear_dropout_rate,
-                        use_group_norm=hstu_configs.hstu_group_norm,
-                        causal=True,
-                        target_aware=True,
-                        max_attn_len=None,
-                        attn_alpha=None,
-                        recompute_normed_x=True,
-                        recompute_uvqk=True,
-                        recompute_y=True,
-                        sort_by_length=True,
-                        contextual_seq_len=0,
-                    ),
-                    is_inference=is_inference,
-                )
-                for _ in range(hstu_configs.hstu_attn_num_layers)
-            ],
-            is_inference=is_inference,
-            kv_cache=KVCache(max_bytes=20 * 2**30)
-        )
+        # stu_module: STU = STUStack(
+        #     stu_list=[
+        #         STULayer(
+        #             config=STULayerConfig(
+        #                 embedding_dim=hstu_configs.hstu_transducer_embedding_dim,
+        #                 num_heads=hstu_configs.hstu_num_heads,
+        #                 hidden_dim=hstu_configs.hstu_attn_linear_dim,
+        #                 attention_dim=hstu_configs.hstu_attn_qk_dim,
+        #                 output_dropout_ratio=hstu_configs.hstu_linear_dropout_rate,
+        #                 use_group_norm=hstu_configs.hstu_group_norm,
+        #                 causal=True,
+        #                 target_aware=True,
+        #                 max_attn_len=None,
+        #                 attn_alpha=None,
+        #                 recompute_normed_x=True,
+        #                 recompute_uvqk=True,
+        #                 recompute_y=True,
+        #                 sort_by_length=True,
+        #                 contextual_seq_len=0,
+        #             ),
+        #             is_inference=is_inference,
+        #         )
+        #         for _ in range(hstu_configs.hstu_attn_num_layers)
+        #     ],
+        #     is_inference=is_inference,
+        #     kv_cache=KVCache(max_bytes=8 * 2**30)
+        # )
 
         # construct HSTU kv cache
         stu_module_kv: STU = STUStack(

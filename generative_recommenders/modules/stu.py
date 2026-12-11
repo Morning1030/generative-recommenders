@@ -16,6 +16,7 @@
 
 # pyre-strict
 import abc
+import time
 import threading
 from collections import OrderedDict, defaultdict
 from dataclasses import dataclass
@@ -59,6 +60,17 @@ class KVCache():
         self._draining = []              # (event, k_gpu, v_gpu): D2H 還在跑，保住 GPU tensor
         self._returning = []             # (event, kc, vc): H2D 還在跑，結束後 pinned 還給 pool
         self._ready = {}
+        self.len_hist = defaultdict(int)
+
+    
+    def prewarm_hist(self, layers, dk, dtype, hist, scale=1.0):
+        esz = torch.empty((), dtype=dtype).element_size()
+        bufs = []
+        for Lr, cnt in hist.items():
+            nbytes = layers * Lr * dk * esz
+            for _ in range(int(cnt * scale) * 2):           # k 和 v
+                bufs.append(torch.empty(nbytes, dtype=torch.uint8, pin_memory=True))
+        del bufs
 
     
     @staticmethod
@@ -109,13 +121,16 @@ class KVCache():
             self._bytes = 0
             self.hit = self.tot = self.evictions = 0
             self.cpu_hit = self.demotions = self.promotions = 0
-                
+                    
     def _demote(self, uid, k, v):
+        t0 = time.perf_counter()
+        self.len_hist[(k.shape[1] + 127) // 128 * 128] += 1
         self.evictions += 1
         if not self._offload:
             return
         kc, vc = self._pin_alloc(k), self._pin_alloc(v)     # alloc pin memory space for k and v on cpu
-        # self._d2h.wait_stream(torch.cuda.current_stream())  # wait until d2h stream is done
+        t1 = time.perf_counter()
+        
         ev_ready = self._ready.pop(uid, None)
         if ev_ready is not None:
             self._d2h.wait_event(ev_ready)
@@ -123,6 +138,10 @@ class KVCache():
             kc.copy_(k, non_blocking=True)
             vc.copy_(v, non_blocking=True)
             ev = torch.cuda.Event(); ev.record(self._d2h)
+        t2 = time.perf_counter()
+        if t2 - t0 > 0.05:
+            print(f"[demote slow] total={1e3*(t2-t0):.0f}ms pin={1e3*(t1-t0):.0f}ms "
+                f"copy={1e3*(t2-t1):.0f}ms bytes={self._nbytes((k,v))/2**20:.0f}MB")
         self._draining.append((ev, k, v))                   # 保住 GPU tensor 直到 D2H 完成
         self._cpu[uid] = (kc, vc, ev)
         self.demotions += 1
@@ -165,66 +184,66 @@ class KVCache():
             self._gpu.move_to_end(uid)
             self._bytes += self._nbytes((k, v))
             # self._evict_gpu()
-            
-    def _promote(self, uid):             # 在 lock 內呼叫，回傳 GPU entry
-        # print(f"transfter kv cache of user {uid}")
-        kc, vc, ev = self._cpu.pop(uid)
-        cur = torch.cuda.current_stream()
-        self._h2d.wait_event(ev)         # D2H 若還沒完成要等
-        with torch.cuda.stream(self._h2d):
-            k = torch.empty(kc.shape, dtype=kc.dtype, device="cuda")
-            v = torch.empty(vc.shape, dtype=vc.dtype, device="cuda")
-            k.copy_(kc, non_blocking=True)
-            v.copy_(vc, non_blocking=True)
-            ev2 = torch.cuda.Event(); ev2.record(self._h2d)
-        k.record_stream(cur); v.record_stream(cur)
-        self._returning.append((ev2, kc, vc))
-        self._tls.wait_ev = ev2
-        self._ready[uid] = ev2
-        self.promotions += 1
-        
-        return (k, v)
                 
     def plan(self, user_ids, uih_lens):
         self._tls.plan_stream = torch.cuda.current_stream()
-        ents, cached = [], []
         self._tls.wait_ev = None
+        ents, cached, pend = [], [], []
         with self._lock:
             self._reap()
-            n_cpu = 0
-            torch.cuda.nvtx.range_push("promote kv")
-            try:
-                for u, n in zip(user_ids, uih_lens):
-                    e = self._gpu.get(u)               # e would be a tuple of (k, v)
-                    if e is None and u in self._cpu:
-                        e = self._promote(u)
-                        self._gpu[u] = e
-                        self._bytes += self._nbytes(e)
-                        n_cpu += 1
-                    if e is not None:
-                        self._gpu.move_to_end(u)
-                        ents.append(e)
-                        cached.append(min(e[0].shape[1], n))
-                    else:
-                        ents.append(None)
-                        cached.append(0)
-            finally:
-                torch.cuda.nvtx.range_pop()
-            # torch.cuda.nvtx.range_push("demote kv")
-            # try:
-            #     self._evict_gpu()
-            # finally:
-            #    torch.cuda.nvtx.range_pop()
+            for idx, (u, n) in enumerate(zip(user_ids, uih_lens)):
+                e = self._gpu.get(u)
+                if e is not None:
+                    self._gpu.move_to_end(u)
+                    ents.append(e); cached.append(min(e[0].shape[1], n))
+                elif u in self._cpu:
+                    kc, vc, ev = self._cpu.pop(u)       # 先取走，別人看不到
+                    pend.append((idx, u, kc, vc, ev))
+                    ents.append(None)                    # 佔位，launch 時填回
+                    cached.append(min(kc.shape[1], n))
+                else:
+                    ents.append(None); cached.append(0)
             self.hit += sum(1 for c in cached if c)
-            self.cpu_hit += n_cpu
+            self.cpu_hit += len(pend)
             self.tot += len(cached)
-
-        if self._tls.wait_ev is not None:
-            torch.cuda.current_stream().wait_event(self._tls.wait_ev)
+        self._tls.pending, self._tls.ents = pend, ents   # ents 要和回傳的是同一個 list 物件
         return cached, ents
+    
+    def launch_promotes(self):
+        pend, ents = self._tls.pending, self._tls.ents
+        self._tls.pending = []
+        if not pend:
+            return
+        cur = torch.cuda.current_stream()
+        with self._lock:
+            self._h2d.wait_stream(cur)
+            for idx, u, kc, vc, ev in pend:
+                k = torch.empty(kc.shape, dtype=kc.dtype, device="cuda")
+                v = torch.empty(vc.shape, dtype=vc.dtype, device="cuda")
+                self._h2d.wait_event(ev)
+                with torch.cuda.stream(self._h2d):
+                    k.copy_(kc, non_blocking=True); v.copy_(vc, non_blocking=True)
+                    ev2 = torch.cuda.Event(); ev2.record(self._h2d)
+                k.record_stream(self._h2d); v.record_stream(self._h2d)
+                self._returning.append((ev2, kc, vc))
+                self._tls.wait_ev = ev2
+                self._ready[u] = ev2
+                self.promotions += 1
+                ents[idx] = (k, v)
+                old = self._gpu.get(u)                   # 期間可能被別的 worker update 過
+                if old is None or old[0].shape[1] < k.shape[1]:
+                    if old is not None:
+                        self._bytes -= self._nbytes(old)
+                    self._gpu[u] = (k, v)
+                    self._gpu.move_to_end(u)
+                    self._bytes += self._nbytes((k, v))
     
     def gather(self, i, ents, cached_lens, like, dk, dv):   # 取代 load()，不碰 layer
         assert torch.cuda.current_stream() == self._tls.plan_stream
+        ev = getattr(self._tls, "wait_ev", None)
+        if ev is not None:
+            torch.cuda.current_stream().wait_event(ev)
+            self._tls.wait_ev = None
         k = [e[0][i, :c] for e, c in zip(ents, cached_lens) if c]
         v = [e[1][i, :c] for e, c in zip(ents, cached_lens) if c]
         return (torch.cat(k) if k else like.new_empty((0, dk)),
@@ -238,9 +257,10 @@ class KVCache():
         for i, uid in enumerate(user_ids):
             if uih_lens[i] > self.length(uid):
                 s, e = offs[i], offs[i] + uih_lens[i]
-                pending.append((uid,
-                                torch.stack([k[s:e] for k, _ in kv_out]),
-                                torch.stack([v[s:e] for _, v in kv_out])))
+                ks = torch.stack([k[s:e] for k, _ in kv_out])
+                vs = torch.stack([v[s:e] for _, v in kv_out])
+                pending.append((uid, ks, vs))
+                # print("KV cache shape", ks.shape, vs.shape)
         return pending
 
     def stash(self, pending, held):                         # held：讓用到的 entry 活到 finish()
@@ -250,6 +270,18 @@ class KVCache():
         for uid, k, v in getattr(self._tls, "pending", []):
             self.update(uid, k, v)
         self._tls.pending, self._tls.held = [], []
+    
+    def stats(self):
+        with self._lock:
+            gpu_b = sum(self._nbytes(e) for e in self._gpu.values())
+            cpu_b = sum(self._nbytes((e[0], e[1])) for e in self._cpu.values())
+            return {
+                "gpu_entries": len(self._gpu), "gpu_GB": gpu_b / 2**30,
+                "cpu_entries": len(self._cpu), "cpu_GB": cpu_b / 2**30,
+                "total_entries": len(self._gpu) + len(self._cpu),
+                "total_GB": (gpu_b + cpu_b) / 2**30,
+                "tracked_gpu_GB": self._bytes / 2**30,    # 應該和 gpu_GB 一致，不一致代表 _bytes 記帳有 bug
+            }
             
 class STU(HammerModule, abc.ABC):
     def cached_forward(
@@ -694,7 +726,17 @@ class STUStack(STU):
         super().__init__(is_inference=is_inference)
         self.kv_cache = kv_cache
         self._stu_layers: torch.nn.ModuleList = torch.nn.ModuleList(modules=stu_list)
-        # self._fwd_lock = threading.RLock()
+        # kv.prewarm(layers=5, dk=512, dtype=torch.bfloat16,
+        #    min_len=4736, max_len=8276, count_per_len=<見下>)
+        LEN_HIST = {4864: 1, 4992: 5, 5120: 3, 5248: 5, 5376: 10, 5504: 20, 5632: 35, 5760: 51,
+         5888: 97, 6016: 146, 6144: 236, 6272: 309, 6400: 368, 6528: 457, 6656: 401,
+         6784: 423, 6912: 411, 7040: 315, 7168: 277, 7296: 237, 7424: 165, 7552: 127,
+         7680: 83, 7808: 51, 7936: 26, 8064: 17, 8192: 8, 8320: 2, 8448: 2, 8576: 1, 8704: 1}
+        esz = 2
+        hist_bytes = sum(c * 2 * 5 * L * 512 * esz for L, c in LEN_HIST.items())
+        print("hist_bytes:", hist_bytes)
+        scale = (35 * 2**30) / hist_bytes
+        self.kv_cache.prewarm_hist(layers=5, dk=512, dtype=torch.bfloat16, hist=LEN_HIST, scale=scale)
 
     def forward(
         self,
