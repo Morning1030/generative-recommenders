@@ -5,7 +5,7 @@ MALLOC_ARENA_MAX=1 \
 NSYS_NVTX_PROFILER_REGISTER_ONLY=0 \
 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
 nsys profile \
-  -o profile/dlrmv3_nsys_N0_kvcache_offload \
+  -o profile/result_261211/dataset_percentage_0.015/dlrmv3_nsys_kv_cache_offload \
   --force-overwrite=true \
   -t cuda,nvtx,osrt,cublas,cudnn \
   --cuda-memory-usage=true \
