@@ -16,9 +16,11 @@
 
 # pyre-strict
 import abc
+import atexit
 import logging
 import os
 import threading
+import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
@@ -45,18 +47,75 @@ except OSError:
 _kv_logger = logging.getLogger(__name__)
 
 
+class _KVTrace:
+    """Logical K/V transfer log for building CXL simulator traces (KV_TRACE=<path>).
+
+    One CSV row per event and no addresses: kv2trace.py decides where each entry
+    lives, because host pointers say nothing about CXL placement.
+    Columns: kind,batch,tid,t_ns,uid,eid,layer,r0,r1,aux
+
+      M      tensor shape, once per process      layer=L, r0=dk, r1=dv, aux=element bytes
+      CLEAR  cache cleared (warmup ends here)
+      P      plan, one row per user of a batch   eid of the hit entry (-1 = miss),
+                                                 r0=cached rows, r1=sequence rows
+      Q      candidates, one row per user        aux=number of candidates
+      N      new host entry                      eid, aux=capacity in rows
+      R      read CXL->GPU, one layer of a user  eid, layer, rows [r0, r1)
+      W      write GPU->CXL, every layer         eid (-1 = no entry), rows [r0, r1),
+                                                 aux=new|app|grow|dup|lost
+      G      regrow copy inside CXL, every layer eid=destination, rows [r0, r1), aux=source eid
+
+    R bytes add up to h2d_bytes and W bytes to d2h_bytes exactly; kv2trace.py checks it.
+    """
+
+    def __init__(self, path: str) -> None:
+        self._f = open(path, "w", buffering=1 << 20)
+        self._lock = threading.Lock()
+        self._next_batch = 0
+        self._f.write("kind,batch,tid,t_ns,uid,eid,layer,r0,r1,aux\n")
+        atexit.register(self.close)
+
+    def new_batch(self) -> int:
+        with self._lock:
+            b = self._next_batch
+            self._next_batch += 1
+            return b
+
+    def log(self, kind, batch, uid, eid, layer, r0, r1, aux) -> None:
+        line = (f"{kind},{batch},{threading.get_ident()},{time.perf_counter_ns()},"
+                f"{uid},{eid},{layer},{r0},{r1},{aux}\n")
+        with self._lock:
+            if not self._f.closed:
+                self._f.write(line)
+
+    def flush(self) -> None:
+        with self._lock:
+            if not self._f.closed:
+                self._f.flush()
+
+    def close(self) -> None:
+        with self._lock:
+            if not self._f.closed:
+                self._f.close()
+
+
+_TRACE: Optional[_KVTrace] = (
+    _KVTrace(os.environ["KV_TRACE"]) if os.environ.get("KV_TRACE") else None
+)
+
+
 class _HostEntry:
     """K/V of one user in pinned host memory (config B: host memory stands in for CXL).
 
     k, v: [num_layers, cap, dim]; rows [0, n) are valid. Rows below n are never
     overwritten, so a reader that planned with length <= n can copy them while
-    another thread appends rows at n and beyond.
+    another thread appends rows at n and beyond. eid names the entry in KV_TRACE.
     """
 
-    __slots__ = ("k", "v", "n")
+    __slots__ = ("k", "v", "n", "eid")
 
-    def __init__(self, k: torch.Tensor, v: torch.Tensor, n: int) -> None:
-        self.k, self.v, self.n = k, v, n
+    def __init__(self, k: torch.Tensor, v: torch.Tensor, n: int, eid: int = -1) -> None:
+        self.k, self.v, self.n, self.eid = k, v, n, eid
 
     @property
     def cap(self) -> int:
@@ -89,10 +148,38 @@ class KVCache():
         self._tls = threading.local()
         self.hit = self.tot = self.evictions = 0
         self.h2d_bytes = self.d2h_bytes = self.regrows = 0
+        self._eid = 0                # next host entry id (KV_TRACE)
+        self._traced_shape = False   # M row written
         _kv_logger.warning(
             f"KVCache store={self.store} prefetch={int(self.prefetch)} "
-            f"max_bytes={max_bytes} headroom={self.headroom}"
+            f"max_bytes={max_bytes} headroom={self.headroom} "
+            f"trace={os.environ.get('KV_TRACE', '')}"
         )
+
+    # ---- KV_TRACE helpers: no-ops unless KV_TRACE is set ----
+    def _tr(self, kind, uid=-1, eid=-1, layer=-1, r0=0, r1=0, aux=""):
+        if _TRACE is not None:
+            _TRACE.log(kind, getattr(self._tls, "batch", -1), uid, eid, layer, r0, r1, aux)
+
+    def _tr_shape(self, L, dk, dv, esize):
+        if _TRACE is not None and not self._traced_shape:
+            self._traced_shape = True
+            self._tr("M", layer=L, r0=dk, r1=dv, aux=esize)
+
+    def _tr_uids(self, n):
+        uids = getattr(self._tls, "uids", None) if _TRACE is not None else None
+        return uids if uids is not None and len(uids) == n else [-1] * n
+
+    def _new_eid(self):          # call with self._lock held
+        self._eid += 1
+        return self._eid
+
+    def trace_candidates(self, num_candidates):
+        # One Q row per user of the batch this thread planned last.
+        if _TRACE is None:
+            return
+        for u, nc in zip(self._tr_uids(len(num_candidates)), num_candidates):
+            self._tr("Q", u, aux=nc)
 
     @staticmethod
     def _len(e):
@@ -122,8 +209,13 @@ class KVCache():
             self._bytes = 0
             self.hit = self.tot = self.evictions = 0
             self.h2d_bytes = self.d2h_bytes = self.regrows = 0
+            self._tr("CLEAR")
+        if _TRACE is not None:
+            _TRACE.flush()
 
     def stats(self) -> str:
+        if _TRACE is not None:
+            _TRACE.flush()
         with self._lock:
             if self.store == "host":
                 alloc = sum((e.k.numel() + e.v.numel()) * e.k.element_size() for e in self._dict.values())
@@ -150,21 +242,29 @@ class KVCache():
     def _update_host(self, uid, start, end, hk, hv, base):
         # hk/hv hold rows [start, end) of every layer. For a miss (start == 0) they are
         # already sized with headroom and become the entry itself.
+        # KV_TRACE: every call logs exactly one W row for the rows [start, end) that
+        # _prepare_host copied off the GPU, aimed at the entry a direct CXL write
+        # would land in (the pinned staging buffer is an artifact of host emulation).
         with self._lock:
             old = self._dict.get(uid)
             if old is not None and old.n >= end:
+                self._tr("W", uid, old.eid, -1, start, end, "dup")
                 return
             if start == 0:
-                new = _HostEntry(hk, hv, end)
+                new = _HostEntry(hk, hv, end, self._new_eid())
+                self._tr("N", uid, new.eid, aux=new.cap)
+                self._tr("W", uid, new.eid, -1, 0, end, "new")
             else:
                 if old is not None and old.n >= start:
                     base = old
                 if base is None or base.n < start:
+                    self._tr("W", uid, getattr(base, "eid", -1), -1, start, end, "lost")
                     return  # rows [0, start) are gone; skip like a lost race
                 if base is old and old.cap >= end:
                     a = old.n - start  # rows [start, old.n) are already there
                     old.k[:, old.n:end].copy_(hk[:, a:])
                     old.v[:, old.n:end].copy_(hv[:, a:])
+                    self._tr("W", uid, old.eid, -1, start, end, "app")
                     self._bytes -= self._nbytes(old)
                     old.n = end
                     self._bytes += self._nbytes(old)
@@ -178,7 +278,10 @@ class KVCache():
                 v[:, :start].copy_(base.v[:, :start])
                 k[:, start:end].copy_(hk)
                 v[:, start:end].copy_(hv)
-                new = _HostEntry(k, v, end)
+                new = _HostEntry(k, v, end, self._new_eid())
+                self._tr("N", uid, new.eid, aux=cap)
+                self._tr("G", uid, new.eid, -1, 0, start, base.eid)
+                self._tr("W", uid, new.eid, -1, start, end, "grow")
                 self.regrows += 1
             if old is not None:
                 self._bytes -= self._nbytes(old)
@@ -201,7 +304,13 @@ class KVCache():
                     cached.append(0)
             self.hit += sum(1 for c in cached if c)
             self.tot += len(cached)
-            
+        if _TRACE is not None:
+            # plan -> dense forward -> finish all run on this thread, so the batch id
+            # and user order travel in thread-local storage.
+            self._tls.batch = _TRACE.new_batch()
+            self._tls.uids = list(user_ids)
+            for u, n, c, e in zip(user_ids, uih_lens, cached, ents):
+                self._tr("P", u, getattr(e, "eid", -1), -1, c, n)
         return cached, ents
 
     def gather(self, i, ents, cached_lens, like, dk, dv):   # 取代 load()，不碰 layer
@@ -219,11 +328,13 @@ class KVCache():
         k = torch.empty((tot, dk), dtype=dt, device=like.device)
         v = torch.empty((tot, dv), dtype=dt, device=like.device)
         o = 0
-        for e, c in zip(ents, cached_lens):
+        for u, e, c in zip(self._tr_uids(len(ents)), ents, cached_lens):
             if c:
                 k[o:o + c].copy_(e.k[i, :c], non_blocking=True)
                 v[o:o + c].copy_(e.v[i, :c], non_blocking=True)
                 o += c
+                self._tr_shape(e.k.shape[0], e.k.shape[2], e.v.shape[2], e.k.element_size())
+                self._tr("R", u, e.eid, i, 0, c)
         with self._lock:
             self.h2d_bytes += (k.numel() + v.numel()) * k.element_size()
         return k, v
@@ -268,6 +379,7 @@ class KVCache():
         L = len(kv_out)
         dk, dv = kv_out[0][0].shape[1], kv_out[0][1].shape[1]
         dt = kv_out[0][0].dtype
+        self._tr_shape(L, dk, dv, kv_out[0][0].element_size())
         pending, nbytes = [], 0
         for i, uid in enumerate(user_ids):
             end = uih_lens[i]

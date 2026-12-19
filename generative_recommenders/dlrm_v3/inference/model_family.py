@@ -191,6 +191,8 @@ class HSTUModelFamily:
             ) = self.sparse.predict(samples)
                         
             num_candidates_cpu = num_candidates.tolist()
+            if kv is not None:
+                kv.trace_candidates(num_candidates_cpu)  # Q rows for KV_TRACE; no-op otherwise
             uih_seq_lengths_cpu = uih_seq_lengths.tolist()
             # print(f"num_candidates: {num_candidates_cpu}")
             # print(f"uih_seq_lengths: {uih_seq_lengths_cpu}")
