@@ -21,6 +21,13 @@ would sit on a CXL device. This script is where placement is decided:
     ~10 users, about 1 GiB) fits one 16 GiB device. Sizes, order and the layout
     inside an entry do not change; only the region base addresses do.
 
+  * --capacity G replays the log with room for only G GiB of K/V (see replay()).
+    A user whose K/V was evicted becomes a miss: no reads, and the whole sequence
+    is written again. Evicted data is dropped, not copied, so it costs no lines.
+    Several values (8,16,24) give one table and, with --split, one set of files
+    each, named batchNNNN-capG.trace. The address map does not reuse evicted
+    space, so write traces with --split --compact.
+
 Events become lines in log order, which is the order the copies were issued:
 
   R  read  CXL->GPU  one layer of one user: K rows, then V rows      -> "R"
@@ -41,6 +48,9 @@ Checks (exit status 1 if one fails):
   * R bytes == h2d_bytes and W bytes == d2h_bytes from the run's stats line
     (pass --stats "<the kv-cache line>" or --h2d/--d2h).
   * lines * 64 == bytes for every event (holds when rows are 64 B multiples).
+  * --capacity: with unlimited room the replay reproduces the log event by event,
+    and at every capacity R + W bytes equal the requested rows (each row of a
+    request is either read or written, unless another batch stored it meanwhile).
 
 Examples:
   # summary and checks only, no trace written
@@ -49,6 +59,8 @@ Examples:
   python kv2trace.py kv_trace_b_pf0.csv --batches 0:10 -o b_pf0_b0-9.trace
   # one file per batch for batches 50, 100, 150
   python kv2trace.py kv_trace_b_pf0.csv --batches 50,100,150 --split traces_b_pf0/ --compact
+  # hit rate and traffic if the CXL device held only 8, 16 or 24 GiB of K/V
+  python kv2trace.py kv_trace_b_pf0.csv --capacity 8,16,24
 """
 
 import argparse
@@ -135,6 +147,136 @@ def blocks(start, nbytes):
     return range(a, end, LINE)
 
 
+class Entry:
+    __slots__ = ("eid", "n", "cap")
+
+    def __init__(self, eid, n, cap):
+        self.eid, self.n, self.cap = eid, n, cap
+
+
+def replay(rows, row_bytes, limit, headroom, count_headroom=False):
+    """The log's events as they would be with `limit` bytes of K/V storage.
+
+    Follows KVCache.plan / _update_host / _evict in stu.py: LRU per user, look-up
+    at the P row, insert and evict at the W row, entries a batch planned with stay
+    readable until it finishes. The order of events is the logged run's. A real
+    run with less room also recomputes more, which shifts how batches overlap.
+
+    Returns (rows, stats).
+    """
+    cache = OrderedDict()      # uid -> Entry, least recently used first
+    out, plans, pending = [], {}, defaultdict(list)
+    last = {r["batch"]: i for i, r in enumerate(rows)}
+    logged = {(r["batch"], r["uid"]) for r in rows if r["kind"] == "W"}
+    prepared = set()
+    st = dict(evictions=0, peak=0, peak_alloc=0, rows=0)   # rows: to read or write
+    used = alloc = eids = 0
+
+    def size(e):
+        return (e.cap if count_headroom else e.n) * row_bytes
+
+    def put(uid, e):
+        nonlocal used, alloc
+        old = cache.pop(uid, None)
+        if old is not None:
+            used, alloc = used - size(old), alloc - old.cap * row_bytes
+        cache[uid] = e
+        used, alloc = used + size(e), alloc + e.cap * row_bytes
+        while limit is not None and used > limit and len(cache) > 1:
+            _, ev = cache.popitem(last=False)
+            used, alloc = used - size(ev), alloc - ev.cap * row_bytes
+            st["evictions"] += 1
+        st["peak"], st["peak_alloc"] = max(st["peak"], used), max(st["peak_alloc"], alloc)
+
+    def write(r, uid, start, end, base):
+        nonlocal used, eids
+
+        def ev(kind, eid, r0, r1, aux):
+            out.append(dict(r, kind=kind, uid=uid, eid=eid, layer=-1, r0=r0, r1=r1, aux=aux))
+
+        old = cache.get(uid)
+        if old is not None and old.n >= end:
+            return ev("W", old.eid, start, end, "dup")
+        if start:
+            if old is not None and old.n >= start:
+                base = old
+            if base is None or base.n < start:
+                return ev("W", base.eid if base else -1, start, end, "lost")
+            if base is old and old.cap >= end:
+                ev("W", old.eid, start, end, "app")
+                # In place: batches that planned with this entry keep seeing it.
+                used -= size(old)
+                old.n = end
+                used += size(old)
+                return put(uid, old)
+        eids += 1
+        new = Entry(eids, end, int(end * (1 + headroom)) + 1)
+        ev("N", new.eid, 0, 0, new.cap)
+        if start:
+            ev("G", new.eid, 0, start, base.eid)
+        ev("W", new.eid, start, end, "grow" if start else "new")
+        put(uid, new)
+
+    for i, r in enumerate(rows):
+        kind, b, uid = r["kind"], r["batch"], r["uid"]
+        if b in pending and b not in prepared and (kind == "W" or last[b] == i):
+            # _prepare_host: before a batch stores anything, drop users with nothing new.
+            prepared.add(b)
+            todo = []
+            for x in pending[b]:
+                u, n, end, _ = x
+                if (b, u) in logged or end > (cache[u].n if u in cache else 0):
+                    todo.append(x)
+                else:
+                    st["rows"] -= end - n
+            pending[b] = todo
+        if kind == "P":
+            end, e = int(r["r1"]), cache.get(uid)
+            n = min(e.n, end) if e is not None else 0
+            if e is not None:
+                cache.move_to_end(uid)
+            plans[b, uid] = (n, e)
+            pending[b].append((uid, n, end, e))
+            st["rows"] += end
+            out.append(dict(r, eid=e.eid if e else -1, r0=n))
+        elif kind == "R":
+            n, e = plans.get((b, uid), (0, None))
+            if n:
+                out.append(dict(r, eid=e.eid, r1=n))
+        elif kind == "W":
+            k = next((k for k, x in enumerate(pending[b]) if x[0] == uid), None)
+            if k is not None:
+                _, n, end, e = pending[b].pop(k)
+                write(r, uid, n, end, e)
+        elif kind not in ("N", "G"):
+            out.append(r)
+        if last[b] == i:
+            # Writes the logged run did not need, because its cache still had the rows.
+            for u, n, end, e in pending.pop(b, []):
+                write(r, u, n, end, e)
+    return out, st
+
+
+def same_events(a, b):
+    """(rows that differ, rows compared) per batch, with entries renamed by first use."""
+    def keys(rows):
+        planned = {r["batch"] for r in rows if r["kind"] == "P"}
+        names, got = {}, defaultdict(list)
+        for r in rows:
+            if r["kind"] == "N" and r["batch"] in planned:
+                names[str(r["eid"])] = len(names)
+        for r in rows:
+            if r["kind"] in "PRWNG" and r["batch"] in planned:
+                aux = names.get(str(r["aux"])) if r["kind"] == "G" else r["aux"]
+                got[r["batch"]].append(tuple(str(x) for x in (
+                    r["kind"], r["uid"], names.get(str(r["eid"])), r["layer"], r["r0"], r["r1"], aux)))
+        return got
+    x, y = keys(a), keys(b)
+    diff = sum(sum(p != q for p, q in zip(x[k], y[k])) + abs(len(x[k]) - len(y[k]))
+               for k in set(x) | set(y))
+    return diff, sum(len(v) for v in x.values())
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -157,6 +299,12 @@ def main():
     ap.add_argument("--compact", action="store_true",
                     help="give addresses only to entries the selected batches touch; "
                          "with --split every batch starts at address 0")
+    ap.add_argument("--capacity", help="GiB of K/V the device can hold, e.g. 16 or 8,16,24. "
+                                       "Counts valid rows, like KV_MAX_GB in the run")
+    ap.add_argument("--count-headroom", action="store_true",
+                    help="--capacity also counts the spare rows reserved for appends, "
+                         "i.e. the space a real device must have")
+    ap.add_argument("--headroom", type=float, default=0.25, help="KV_HEADROOM of the run")
     args = ap.parse_args()
 
     with open(args.log, newline="") as f:
@@ -168,13 +316,54 @@ def main():
     if not shape:
         sys.exit("no M row: the run never moved K/V (was KV_STORE=host?)")
     m = shape[-1]
-    L, dk, dv, es = int(m["layer"]), int(m["r0"]), int(m["r1"]), int(m["aux"])
+    shape = int(m["layer"]), int(m["r0"]), int(m["r1"]), int(m["aux"])
 
     clears = [i for i, r in enumerate(rows) if r["kind"] == "CLEAR"]
     if clears and not args.include_warmup:
         rows = rows[clears[-1] + 1:]
     elif not clears:
         print("warning: no CLEAR row; using every event (warmup included)", file=sys.stderr)
+
+    h2d, d2h = parse_stats(args.stats)
+    h2d = args.h2d if args.h2d is not None else h2d
+    d2h = args.d2h if args.d2h is not None else d2h
+    if not args.capacity:
+        sys.exit(0 if convert(args, rows, shape, h2d, d2h)[0] else 1)
+
+    caps = [float(x) for x in args.capacity.split(",")]
+    if args.out and len(caps) > 1:
+        sys.exit("several capacities need --split, not -o")
+    L, dk, dv, es = shape
+    row_bytes = L * (dk + dv) * es
+    print("=== the run as logged")
+    ok = convert(args, rows, shape, h2d, d2h, write=False)[0]
+    diff, n = same_events(rows, replay(rows, row_bytes, None, args.headroom)[0])
+    print(f"check replay (unlimited room == log): "
+          f"{'PASS' if not diff else 'FAIL'} ({n - diff} of {n} events equal)")
+    if diff:
+        sys.exit("The replay does not reproduce this log, so --capacity would be wrong. Did the run "
+                 "itself evict (KV_MAX_GB), or use another KV_HEADROOM (see --headroom)?")
+    table = []
+    for g in caps:
+        print(f"\n=== {g:g} GiB of K/V")
+        new, st = replay(rows, row_bytes, g * 2**30, args.headroom, args.count_headroom)
+        good, t = convert(args, new, shape, None, None, tag=f"-cap{g:g}",
+                          total=st["rows"] * row_bytes)
+        ok &= good
+        table.append((g, t, st))
+    nb = len({r["batch"] for r in rows if r["kind"] == "P"})
+    print(f"\n{'GiB':>6}{'hit rate':>10}{'evictions':>11}{'R MB/batch':>12}{'W MB/batch':>12}"
+          f"{'regrow MB':>11}{'peak GiB':>10}{'with headroom':>15}")
+    for g, t, st in table:
+        print(f"{g:6g}{t['hits'] / t['users']:10.1%}{st['evictions']:11d}"
+              f"{t['r_bytes'] / nb / 1e6:12.1f}{t['w_bytes'] / nb / 1e6:12.1f}"
+              f"{t['g_bytes'] / 1e6:11.1f}{st['peak'] / 2**30:10.2f}{st['peak_alloc'] / 2**30:15.2f}")
+    sys.exit(0 if ok else 1)
+
+
+def convert(args, rows, shape, h2d, d2h, tag="", write=True, total=None):
+    """Count, check and (if write) emit the lines of `rows`. Returns (ok, totals)."""
+    L, dk, dv, es = shape
 
     # Batch numbers in official-run order (first P row of each batch id).
     order = OrderedDict()
@@ -183,7 +372,7 @@ def main():
             order.setdefault(int(r["batch"]), len(order))
     nb = len(order)
     sel = set(parse_batches(args.batches, nb))
-    want_lines = bool(args.out or args.split)
+    want_lines = write and bool(args.out or args.split)
 
     caps = {} if args.compact else None
 
@@ -199,8 +388,8 @@ def main():
     tot = defaultdict(int)
     misaligned = 0
 
-    out_all = open(args.out, "w", newline="\n") if args.out else None
-    if args.split:
+    out_all = open(args.out, "w", newline="\n") if want_lines and args.out else None
+    if want_lines and args.split:
         os.makedirs(args.split, exist_ok=True)
     files = {}  # batch no -> open file; batches overlap in the log, so keep all open
 
@@ -208,7 +397,8 @@ def main():
         if out_all is not None:
             return out_all
         if b not in files:
-            files[b] = open(os.path.join(args.split, f"batch{b:04d}.trace"), "w", newline="\n")
+            files[b] = open(os.path.join(args.split, f"batch{b:04d}{tag}.trace"),
+                            "w", newline="\n")
         return files[b]
 
     def region(lay, eid, rows_needed):
@@ -297,6 +487,8 @@ def main():
     keys = ["users", "hits", "candidates", "cached_rows", "seq_rows", "r_bytes", "w_bytes",
             "g_bytes", "lines", "w_new", "w_app", "w_grow", "w_dup", "w_lost"]
     summ = args.summary or args.log + ".summary.csv"
+    if tag:
+        summ = re.sub(r"(\.summary)?\.csv$", "", summ) + tag + ".summary.csv"
     with open(summ, "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["batch"] + keys)
@@ -316,11 +508,13 @@ def main():
     used = list(layouts.values()) or [shared]
     top, anon = max(x.top for x in used), sum(x.anon for x in used)
     what = "largest address space per file" if layouts else "address space"
-    print(f"entries={entries} {what}={top / gib:.2f} GiB anonymous regions={anon}")
+    placed = want_lines or not args.capacity   # else no addresses are used
+    print(f"entries={entries}" + (f" {what}={top / gib:.2f} GiB anonymous regions={anon}"
+                                  if placed else ""))
     for b in sorted(files):
         print(f"  batch {b}: {per[b]['lines']} lines, R {per[b]['r_bytes'] / 1e6:.1f} MB, "
               f"W {per[b]['w_bytes'] / 1e6:.1f} MB -> {files[b].name}")
-    if top > args.devices * args.dev_cap:
+    if placed and top > args.devices * args.dev_cap:
         print(f"warning: {top / gib:.2f} GiB of regions exceed {args.devices} x "
               f"{args.dev_cap / gib:.0f} GiB; use --compact or raise --devices/--dev-cap, or Xerxes "
               f"will wrap addresses", file=sys.stderr)
@@ -328,11 +522,11 @@ def main():
     print(f"lines (all batches)={tot['lines']}  selected batches={nsel}  "
           f"summary -> {summ}")
 
-    h2d, d2h = parse_stats(args.stats)
-    h2d = args.h2d if args.h2d is not None else h2d
-    d2h = args.d2h if args.d2h is not None else d2h
     ok = True
-    for name, got, exp in (("h2d", tot["r_bytes"], h2d), ("d2h", tot["w_bytes"], d2h)):
+    checks = [("h2d", tot["r_bytes"], h2d), ("d2h", tot["w_bytes"], d2h)]
+    if total is not None:
+        checks = [("R + W == requested rows", tot["r_bytes"] + tot["w_bytes"], total)]
+    for name, got, exp in checks:
         if exp is None:
             print(f"check {name}: skipped (no expected value)")
         elif got == exp:
@@ -345,7 +539,7 @@ def main():
         ok = False
     else:
         print("check 64 B alignment: PASS")
-    sys.exit(0 if ok else 1)
+    return ok, tot
 
 
 if __name__ == "__main__":
