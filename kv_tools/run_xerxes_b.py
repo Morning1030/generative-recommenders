@@ -60,6 +60,12 @@ def generate(x, toml, trace, dram, extra):
         subprocess.run(gen, cwd=x, check=True, stdout=f)
 
 
+def last_lines(path, n=5):
+    """The end of a simulator's stderr, where an exception says what went wrong."""
+    with open(path, errors="replace") as f:
+        return "".join(f"    {line.rstrip()}\n" for line in f.readlines()[-n:])
+
+
 def summarize(x, log):
     return subprocess.run([sys.executable, "configs/summarize.py", log], cwd=x, check=True,
                           stdout=subprocess.PIPE, universal_newlines=True).stdout
@@ -71,8 +77,11 @@ def baseline(x, binary, out, dram, trace):
         tag = os.path.join(out, f"{dram}-{name}")
         generate(x, tag + ".toml", trace, dram, ["--mode", mode, "--log", tag + ".csv"])
         with open(tag + ".err", "w") as e:
-            subprocess.run(binary + [tag + ".toml"], cwd=x, check=True,
-                           stdout=subprocess.DEVNULL, stderr=e)
+            rc = subprocess.run(binary + [tag + ".toml"], cwd=x,
+                                stdout=subprocess.DEVNULL, stderr=e).returncode
+        if rc:
+            sys.exit(f"{dram} {name}: the simulator stopped with code {rc}. End of {tag}.err:\n"
+                     + last_lines(tag + ".err"))
         text = summarize(x, tag + ".csv")
         with open(tag + ".txt", "w") as f:
             f.write(text)
@@ -150,7 +159,7 @@ def run(x, binary, out, dram, name, trace, lines, width):
     # also receives one end-of-trace marker.
     problems = []
     if rc != 0:
-        problems.append(f"exit code {rc}")
+        problems.append(f"exit code {rc}: " + " ".join(last_lines(tag + ".err", 2).split()))
     if issued != lines + 1:
         problems.append(f"issued {issued:.0f}, expected {lines + 1}")
     if recv != lines + 2:

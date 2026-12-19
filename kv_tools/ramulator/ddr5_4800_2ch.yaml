@@ -55,6 +55,8 @@ MemorySystem:
       nFAW: 32         # max(32 nCK, 13.333 ns), 1 KB page
       nREFSBRD: 72     # 30 ns; not used, refresh is all-bank
       nCS: 2           # rank switch, Ramulator's own value
+    RFM:               # the DDR5 model aborts without this group, although the
+      BRC: 2           # Generic controller never issues RFM; 2 is its default
 
   Controller:
     impl: Generic
