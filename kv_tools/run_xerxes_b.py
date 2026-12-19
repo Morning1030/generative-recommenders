@@ -24,6 +24,13 @@ floor set by DRAM. The estimate is the larger of the two:
 
 "CXL 3.0 x8" here means its link speed only: no 256 B flits, no peer-to-peer.
 
+--mapping picks how addresses spread over the DRAM: mop4clxor puts neighbouring
+lines in different bank groups, robaracoch (Baseline-1's) fills one bank first.
+On DDR5 one bank group alone gives 51.2 GB/s for reads and 25.6 GB/s for writes;
+the controller's request window overlaps the next rank, so expect somewhat more.
+That is below a CXL 3.0 x8 link, so the choice can decide what the limit is. Report
+both ("--mapping both") rather than only the faster one.
+
 Needs patch_xerxes_clock.py applied to the Xerxes checkout. Without it the DRAM
 clock advances per simulator event instead of per ns, which fixes every write at
 about 8 ns and makes all DRAM times wrong. The script refuses to start without
@@ -42,6 +49,7 @@ Run from anywhere:
   python3 run_xerxes_b.py --xerxes ~/Xerxes --lines 1000000 traces/batch0141.trace   # smoke
   python3 run_xerxes_b.py --xerxes ~/Xerxes traces/batch*.trace                      # full
   python3 run_xerxes_b.py --xerxes ~/Xerxes --split-rw traces/batch0141-cap*.trace   # R and W apart
+  python3 run_xerxes_b.py --xerxes ~/Xerxes --split-rw --mapping both traces/batch0141-cap8.trace
 """
 
 import argparse
@@ -57,21 +65,40 @@ from concurrent.futures import ThreadPoolExecutor
 
 WIDTHS = {256: 3, 512: 2, 576: 1}          # bus width in bits -> ns per 72 B packet
 REAL = (("CXL 2.0 x8", 2.25), ("CXL 3.0 x8", 1.125))
-WRITE_SAMPLE = 200000                      # writes simulated per trace with --split-rw
+WRITE_SAMPLE = 100000                      # writes simulated per trace with --split-rw
 HERE = os.path.dirname(os.path.abspath(__file__))
-DRAMS = {  # name -> (Ramulator config, device capacity in GiB); None = aim-multi.py's default
+DRAMS = {  # name -> (Ramulator config, device capacity in GiB); relative to the Xerxes checkout
     "ddr5-4800": (os.path.join(HERE, "ramulator", "ddr5_4800_2ch.yaml"), 64),
-    "gddr6": (None, 16),
+    "gddr6": (os.path.join("configs", "ramulator", "plain.yaml"), 16),
 }
+MAPPERS = {"mop4clxor": "MOP4CLXOR", "robaracoch": "RoBaRaCoCh"}
 
 
-def generate(x, toml, trace, dram, extra):
-    cfg, cap = DRAMS[dram]
+def memory_configs(x, out, dram, choice):
+    """Write one Ramulator config per address mapping to out; return (label, path, GiB) each."""
+    path, cap = DRAMS[dram]
+    with open(os.path.join(x, path)) as f:
+        text = f.read()
+    rx = re.compile(r"(AddrMapper:[ \t]*\n[ \t]*impl:[ \t]*)(\w+)")
+    found = rx.findall(text)
+    if len(found) != 1:
+        sys.exit(f"{path}: expected one AddrMapper, found {len(found)}")
+    own = found[0][1]
+    names = {"own": [own], "both": list(MAPPERS.values())}.get(choice) or [MAPPERS[choice]]
+    res = []
+    for name in names:
+        dst = os.path.join(out, f"{dram}-{name.lower()}.yaml")
+        with open(dst, "w") as f:
+            f.write(rx.sub(lambda m: m.group(1) + name, text))
+        res.append((f"{dram}-{name.lower()}", dst, cap))
+    return res
+
+
+def generate(x, toml, trace, mem, extra):
+    _, cfg, cap = mem
     gen = [sys.executable, "configs/aim-multi.py", "--trace", trace, "--ports", "1",
            "--devs-per-port", "1", "--dev-capacity", str(cap),
-           "--max-clock", "2000000000"] + extra
-    if cfg:
-        gen += ["--ramulator-config", cfg]
+           "--max-clock", "2000000000", "--ramulator-config", cfg] + extra
     text = subprocess.run(gen, cwd=x, check=True, stdout=subprocess.PIPE,
                           universal_newlines=True).stdout
     # 0 = memory follows simulated time (patch_xerxes_clock.py)
@@ -116,11 +143,12 @@ def summarize(x, log):
                           stdout=subprocess.PIPE, universal_newlines=True).stdout
 
 
-def baseline(x, binary, out, dram, trace):
+def baseline(x, binary, out, mem, trace):
     """Unloaded and saturated latency of this DRAM with the trace golden/ uses."""
+    dram = mem[0]
     for mode, name in (("unl", "unloaded"), ("sat", "saturated")):
         tag = os.path.join(out, f"{dram}-{name}")
-        generate(x, tag + ".toml", trace, dram, ["--mode", mode, "--log", tag + ".csv"])
+        generate(x, tag + ".toml", trace, mem, ["--mode", mode, "--log", tag + ".csv"])
         with open(tag + ".err", "w") as e:
             rc = subprocess.run(binary + [tag + ".toml"], cwd=x,
                                 stdout=subprocess.DEVNULL, stderr=e).returncode
@@ -201,10 +229,10 @@ def prepare(path, out, limit, split):
     return parts
 
 
-def run(x, binary, out, dram, part, width):
+def run(x, binary, out, mem, part, width):
     name, trace, lines = part["name"], part["path"], part["lines"]
-    tag = os.path.join(out, f"{name}-{dram}-w{width}")
-    generate(x, tag + ".toml", trace, dram,
+    tag = os.path.join(out, f"{name}-{mem[0]}-w{width}")
+    generate(x, tag + ".toml", trace, mem,
              ["--mode", "sat", "--bus-width", str(width), "--log", "/dev/null"])
     t0 = time.time()
     with open(tag + ".err", "w") as e:
@@ -247,7 +275,7 @@ def run(x, binary, out, dram, part, width):
     elif part["kind"] == "RW" and left > 0.001 * lines:
         problems.append(f"{left:.0f} writes had not reached DRAM; use --split-rw")
     ms *= part["total"] / lines
-    return dict(trace=name, dram=dram, width=width, ns_per_pkt=WIDTHS.get(width, ""), lines=lines,
+    return dict(trace=name, memory=mem[0], width=width, ns_per_pkt=WIDTHS.get(width, ""), lines=lines,
                 total_lines=part["total"], writes_left=left, clock_ratio=ratio,
                 gbps=bw, ms=ms, avg_lat_ns=num(r"Average latency \(ns\): *([0-9.eE+-]+)", agg),
                 wall_s=wall, problems="; ".join(problems))
@@ -266,6 +294,8 @@ def main():
                          "times are scaled to the whole batch")
     ap.add_argument("--jobs", type=int, default=3, help="simulations to run at the same time")
     ap.add_argument("--dram", choices=sorted(DRAMS), default="ddr5-4800")
+    ap.add_argument("--mapping", choices=["own", "both"] + sorted(MAPPERS), default="own",
+                    help="address mapping; own = the one in the DRAM's config (default)")
     ap.add_argument("--baseline", action="store_true",
                     help="also record this DRAM's unloaded and saturated latency")
     ap.add_argument("--baseline-trace", default="traces/BTree-mini.trace",
@@ -288,17 +318,20 @@ def main():
             sys.exit("golden-sat: DIFFERENT from golden/saturated.txt; stop and fix this first")
         print("golden-sat: same as Baseline-1" + (" (averages within 0.2 ns)" if diffs else ""),
               flush=True)
+    mems = memory_configs(x, out, args.dram, args.mapping)
     if args.baseline:
-        baseline(x, binary, out, args.dram, args.baseline_trace)
+        for mem in mems:
+            baseline(x, binary, out, mem, args.baseline_trace)
 
     todo = [p for t in traces for p in prepare(t, out, args.lines, args.split_rw)]
     with ThreadPoolExecutor(args.jobs) as pool:
-        futs = [pool.submit(run, x, binary, out, args.dram, p, w) for p in todo for w in WIDTHS]
+        futs = [pool.submit(run, x, binary, out, mem, p, w)
+                for p in todo for mem in mems for w in WIDTHS]
         res = []
         for f in futs:
             r = f.result()
             res.append(r)
-            print(f"{r['trace']} width {r['width']}: {r['gbps']:.2f} GB/s, {r['ms']:.2f} ms, "
+            print(f"{r['trace']} {r['memory']} width {r['width']}: {r['gbps']:.2f} GB/s, {r['ms']:.2f} ms, "
                   f"wall {r['wall_s']:.0f} s, {r['problems'] or 'OK'}", flush=True)
 
     res_csv = os.path.join(out, "results.csv")
@@ -308,25 +341,25 @@ def main():
         w.writerows(res)
 
     print(f"\nTime per batch (ms), {args.dram}. CXL columns: estimate and what limits it")
-    print(f"{'trace':28}{'R MB':>8}{'W MB':>8}{'3 ns':>8}{'2 ns':>8}{'1 ns':>8}"
+    print(f"{'trace':26}{'mapping':>11}{'R MB':>8}{'W MB':>8}{'3 ns':>8}{'2 ns':>8}{'1 ns':>8}"
           + "".join(f"{n:>18}" for n, _ in REAL))
-    bad = False
-    for p in todo:
+    for p, (mem, _, _) in itertools.product(todo, mems):
         n, k, rd = p["name"], p["total"], p["reads"]
-        t = {r["ns_per_pkt"]: r["ms"] for r in res if r["trace"] == n}
-        bad |= any(r["problems"] for r in res if r["trace"] == n)
+        t = {r["ns_per_pkt"]: r["ms"] for r in res if (r["trace"], r["memory"]) == (n, mem)}
         cells = ""
         for _, ns in REAL:
             link, floor = t[3] * ns / 3, t[1]
             cells += f"{max(link, floor):>11.2f} " + f"{'link' if link >= floor else 'DRAM':<6}"
-        print(f"{n:28}{rd * 64 / 1e6:8.1f}{(k - rd) * 64 / 1e6:8.1f}{t[3]:8.2f}{t[2]:8.2f}"
-              f"{t[1]:8.2f}{cells}")
+        print(f"{n:26}{mem[len(args.dram) + 1:]:>11}{rd * 64 / 1e6:8.1f}{(k - rd) * 64 / 1e6:8.1f}"
+              f"{t[3]:8.2f}{t[2]:8.2f}{t[1]:8.2f}{cells}")
         ideal = k * 3e-6
         if abs(t[3] / ideal - 1) > 0.02 and rd in (0, k):
             print(f"  note: the 3 ns run is not link-bound ({t[3]:.2f} ms, link alone {ideal:.2f});"
                   " DRAM limits every speed here")
-        if p["lines"] < k:
-            print(f"  scaled from the first {p['lines']} of {k} lines")
+    for p in todo:
+        if p["lines"] < p["total"]:
+            print(f"{p['name']}: scaled from the first {p['lines']} of {p['total']} lines")
+    bad = any(r["problems"] for r in res)
     print(f"\nresults -> {res_csv}")
     if bad:
         sys.exit("some runs failed a check (see above); do not use those numbers")
