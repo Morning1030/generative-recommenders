@@ -3,13 +3,20 @@
 
 For every trace (from kv2trace.py --compact --split) and every link setting it
 builds a config with configs/aim-multi.py, runs Xerxes, checks that the run is
-complete, and reports how long the batch occupies the link.
+complete, and reports how long the batch takes.
+
+--dram picks the memory behind the link: ddr5-4800 (default, 2 DDR5 channels,
+64 GiB, kv_tools/ramulator/ddr5_4800_2ch.yaml) or gddr6 (Baseline-1's GDDR6-AiM
+device, 16 GiB). The GDDR6 golden check always runs first, because it tells
+whether the simulator itself still behaves as it did when Baseline-1 was frozen.
+--baseline also records the unloaded and saturated latency of the chosen DRAM.
 
 Why three link settings: Xerxes charges a whole number of ns per packet, and a
 64 B read or write is 72 B on the wire (frame_size 8). CXL 2.0 x8 (32 B/ns)
 needs 2.25 ns and CXL 3.0 x8 (64 B/ns) needs 1.125 ns, neither of which a 1 ns
-clock can express. So the script simulates 3, 2 and 1 ns per packet, checks that
-the batch time is linear in between, and interpolates:
+clock can express. So the script simulates 3, 2 and 1 ns per packet. If the link
+is the limit, time grows in proportion to ns per packet; the 1 ns run gives the
+floor set by DRAM. The estimate is the larger of the two:
 
   width 256 bit -> 3 ns, 21.3 GB/s   the frozen Baseline-1 link (2.0 x8, rounded up)
   width 512 bit -> 2 ns, 32.0 GB/s
@@ -35,14 +42,48 @@ from concurrent.futures import ThreadPoolExecutor
 
 WIDTHS = {256: 3, 512: 2, 576: 1}          # bus width in bits -> ns per 72 B packet
 REAL = (("CXL 2.0 x8", 2.25), ("CXL 3.0 x8", 1.125))
+HERE = os.path.dirname(os.path.abspath(__file__))
+DRAMS = {  # name -> (Ramulator config, device capacity in GiB); None = aim-multi.py's default
+    "ddr5-4800": (os.path.join(HERE, "ramulator", "ddr5_4800_2ch.yaml"), 64),
+    "gddr6": (None, 16),
+}
+
+
+def generate(x, toml, trace, dram, extra):
+    cfg, cap = DRAMS[dram]
+    gen = [sys.executable, "configs/aim-multi.py", "--trace", trace, "--ports", "1",
+           "--devs-per-port", "1", "--dev-capacity", str(cap),
+           "--max-clock", "2000000000"] + extra
+    if cfg:
+        gen += ["--ramulator-config", cfg]
+    with open(toml, "w") as f:
+        subprocess.run(gen, cwd=x, check=True, stdout=f)
+
+
+def summarize(x, log):
+    return subprocess.run([sys.executable, "configs/summarize.py", log], cwd=x, check=True,
+                          stdout=subprocess.PIPE, universal_newlines=True).stdout
+
+
+def baseline(x, binary, out, dram, trace):
+    """Unloaded and saturated latency of this DRAM with the trace golden/ uses."""
+    for mode, name in (("unl", "unloaded"), ("sat", "saturated")):
+        tag = os.path.join(out, f"{dram}-{name}")
+        generate(x, tag + ".toml", trace, dram, ["--mode", mode, "--log", tag + ".csv"])
+        with open(tag + ".err", "w") as e:
+            subprocess.run(binary + [tag + ".toml"], cwd=x, check=True,
+                           stdout=subprocess.DEVNULL, stderr=e)
+        text = summarize(x, tag + ".csv")
+        with open(tag + ".txt", "w") as f:
+            f.write(text)
+        print(f"--- {dram} {name} -> {tag}.txt\n{text}", flush=True)
 
 
 def golden_check(x, binary):
     """Baseline-1 must still reproduce before any new number is trusted."""
     subprocess.run(binary + ["golden/golden-sat.toml"], cwd=x, check=True,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    now = subprocess.run([sys.executable, "configs/summarize.py", "output/golden-sat.csv"],
-                         cwd=x, check=True, stdout=subprocess.PIPE, universal_newlines=True).stdout
+    now = summarize(x, "output/golden-sat.csv")
     with open(os.path.join(x, "golden", "saturated.txt")) as f:
         return now.split() == f.read().split()
 
@@ -64,13 +105,10 @@ def prepare(path, out, limit):
     return name, os.path.abspath(path), n, r
 
 
-def run(x, binary, out, name, trace, lines, width):
-    tag = os.path.join(out, f"{name}-w{width}")
-    gen = [sys.executable, "configs/aim-multi.py", "--trace", trace, "--ports", "1",
-           "--devs-per-port", "1", "--mode", "sat", "--bus-width", str(width),
-           "--max-clock", "2000000000", "--log", "/dev/null"]
-    with open(tag + ".toml", "w") as f:
-        subprocess.run(gen, cwd=x, check=True, stdout=f)
+def run(x, binary, out, dram, name, trace, lines, width):
+    tag = os.path.join(out, f"{name}-{dram}-w{width}")
+    generate(x, tag + ".toml", trace, dram,
+             ["--mode", "sat", "--bus-width", str(width), "--log", "/dev/null"])
     t0 = time.time()
     with open(tag + ".err", "w") as e:
         rc = subprocess.run(binary + [tag + ".toml"], cwd=x, stdout=subprocess.DEVNULL,
@@ -101,7 +139,7 @@ def run(x, binary, out, name, trace, lines, width):
     if not bw > 0:
         problems.append("no bandwidth in the output")
     ms = lines * 64 / bw / 1e6 if bw > 0 else float("nan")
-    return dict(trace=name, width=width, ns_per_pkt=WIDTHS.get(width, ""), lines=lines,
+    return dict(trace=name, dram=dram, width=width, ns_per_pkt=WIDTHS.get(width, ""), lines=lines,
                 gbps=bw, ms=ms, avg_lat_ns=num(r"Average latency \(ns\): *([0-9.eE+-]+)", agg),
                 wall_s=wall, problems="; ".join(problems))
 
@@ -115,6 +153,11 @@ def main():
     ap.add_argument("--out", default="kv_xerxes_out", help="directory for configs and results")
     ap.add_argument("--lines", type=int, default=0, help="only the first N lines (smoke test)")
     ap.add_argument("--jobs", type=int, default=3, help="simulations to run at the same time")
+    ap.add_argument("--dram", choices=sorted(DRAMS), default="ddr5-4800")
+    ap.add_argument("--baseline", action="store_true",
+                    help="also record this DRAM's unloaded and saturated latency")
+    ap.add_argument("--baseline-trace", default="traces/BTree-mini.trace",
+                    help="trace for --baseline, relative to --xerxes")
     ap.add_argument("--skip-golden", action="store_true")
     args = ap.parse_args()
 
@@ -128,11 +171,13 @@ def main():
         if not golden_check(x, binary):
             sys.exit("golden-sat: DIFFERENT from golden/saturated.txt; stop and fix this first")
         print("golden-sat: same as Baseline-1", flush=True)
+    if args.baseline:
+        baseline(x, binary, out, args.dram, args.baseline_trace)
 
     todo = [prepare(t, out, args.lines) for t in traces]
     info = {n: (k, r) for n, _, k, r in todo}
     with ThreadPoolExecutor(args.jobs) as pool:
-        futs = [pool.submit(run, x, binary, out, n, p, k, w)
+        futs = [pool.submit(run, x, binary, out, args.dram, n, p, k, w)
                 for n, p, k, _ in todo for w in WIDTHS]
         res = []
         for f in futs:
@@ -147,20 +192,24 @@ def main():
         w.writeheader()
         w.writerows(res)
 
-    print("\nLink time per batch (ms)")
+    print(f"\nTime per batch (ms), {args.dram}. CXL columns: estimate and what limits it")
     print(f"{'trace':28}{'R MB':>8}{'W MB':>8}{'3 ns':>8}{'2 ns':>8}{'1 ns':>8}"
-          + "".join(f"{n:>12}" for n, _ in REAL) + "  linear?")
+          + "".join(f"{n:>18}" for n, _ in REAL))
     bad = False
     for n, _, _, _ in todo:
         t = {r["ns_per_pkt"]: r["ms"] for r in res if r["trace"] == n}
         bad |= any(r["problems"] for r in res if r["trace"] == n)
         k, rd = info[n]
-        v20 = t[2] + (t[3] - t[2]) * 0.25          # 2.25 ns, between 2 and 3
-        v30 = t[1] + (t[2] - t[1]) * 0.125         # 1.125 ns, between 1 and 2
-        step1, step2 = t[2] - t[1], t[3] - t[2]
-        lin = abs(step1 - step2) <= 0.05 * max(abs(step2), 1e-9)
+        cells = ""
+        for _, ns in REAL:
+            link, floor = t[3] * ns / 3, t[1]
+            cells += f"{max(link, floor):>11.2f} " + f"{'link' if link >= floor else 'DRAM':<6}"
         print(f"{n:28}{rd * 64 / 1e6:8.1f}{(k - rd) * 64 / 1e6:8.1f}{t[3]:8.2f}{t[2]:8.2f}"
-              f"{t[1]:8.2f}{v20:12.2f}{v30:12.2f}  {'yes' if lin else 'NO: not link-bound'}")
+              f"{t[1]:8.2f}{cells}")
+        ideal = k * 3e-6
+        if abs(t[3] / ideal - 1) > 0.02 and rd in (0, k):
+            print(f"  note: the 3 ns run is not link-bound ({t[3]:.2f} ms, link alone {ideal:.2f});"
+                  " DRAM limits every speed here")
     print(f"\nresults -> {res_csv}")
     if bad:
         sys.exit("some runs failed a check (see above); do not use those numbers")

@@ -1,0 +1,69 @@
+# Plain CXL memory expander with DDR5-4800, for Ramulator 2 inside Xerxes.
+#
+# Organization: 2 DDR5 channels = 4 independent 32-bit sub-channels (Ramulator
+# calls each one a "channel"), 2 ranks, 16 Gb x8 chips.
+#   capacity 4 x 2 x 4 chips x 2 GiB = 64 GiB  -> use --dev-capacity 64
+#   peak     4 x 4 B x 4800 MT/s     = 76.8 GB/s (about 71 after refresh)
+# One burst is 32 bit x BL16 = 64 B, the same as one Xerxes line.
+#
+# Timing: DDR5-4800 column (40-39-39) of a DDR5 module datasheet (AQD-D5V8GN48-SC,
+# timing table and SPD bytes), converted to cycles of tCK = 416 ps with
+# Ramulator's own JEDEC DDR5 rounding. This Ramulator has presets for 3200 only,
+# so every value is listed. tRFC and tREFI come from Ramulator's 16 Gb table
+# (295 / 160 / 130 ns, the same as the module's SPD; tREFI 3.9 us).
+#
+# Address mapping: MOP4CLXOR, which spreads neighbouring lines over bank groups.
+# The GDDR6 baseline used RoBaRaCoCh; on DDR5 that keeps a sequential stream in
+# one bank group, where tCCD_L limits reads to 51.2 GB/s and writes to 25.6 GB/s.
+Frontend:
+  impl: GEM5
+  clock_ratio: 1
+  Translation:
+    impl: NoTranslation
+    max_addr: 2147483648
+
+MemorySystem:
+  impl: GenericDRAM
+  clock_ratio: 1
+
+  DRAM:
+    impl: DDR5
+    org:
+      preset: DDR5_16Gb_x8
+      channel: 4
+      rank: 2
+    timing:
+      rate: 4800
+      nBL: 8
+      nCL: 40
+      nRCD: 39
+      nRP: 39
+      nRAS: 77         # 32 ns
+      nRC: 117         # 48.666 ns
+      nWR: 72          # 30 ns
+      nRTP: 18         # max(12 nCK, 7.5 ns)
+      nCWL: 38         # CL - 2
+      nPPD: 2
+      nCCDS: 8
+      nCCDS_WR: 8
+      nCCDS_WTR: 52    # CWL + BL/2 + max(4 nCK, 2.5 ns)  = 38 + 8 + 6
+      nCCDL: 12        # max(8 nCK, 5 ns)
+      nCCDL_WR: 24     # tCCD_L_WR2 = max(16 nCK, 10 ns): x8 writes a full ECC word, no RMW
+      nCCDL_WTR: 70    # CWL + BL/2 + max(16 nCK, 10 ns)  = 38 + 8 + 24
+      nRRDS: 8
+      nRRDL: 12        # max(8 nCK, 5 ns)
+      nFAW: 32         # max(32 nCK, 13.333 ns), 1 KB page
+      nREFSBRD: 72     # 30 ns; not used, refresh is all-bank
+      nCS: 2           # rank switch, Ramulator's own value
+
+  Controller:
+    impl: Generic
+    clock_ratio: 1
+    Scheduler:
+      impl: FRFCFS
+    RefreshManager:
+      impl: AllBank
+    plugins:
+
+  AddrMapper:
+    impl: MOP4CLXOR
