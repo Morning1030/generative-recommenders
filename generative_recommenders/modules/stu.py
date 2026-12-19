@@ -16,6 +16,8 @@
 
 # pyre-strict
 import abc
+import logging
+import os
 import threading
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -40,28 +42,99 @@ except OSError:
     pass
 
 
+_kv_logger = logging.getLogger(__name__)
+
+
+class _HostEntry:
+    """K/V of one user in pinned host memory (config B: host memory stands in for CXL).
+
+    k, v: [num_layers, cap, dim]; rows [0, n) are valid. Rows below n are never
+    overwritten, so a reader that planned with length <= n can copy them while
+    another thread appends rows at n and beyond.
+    """
+
+    __slots__ = ("k", "v", "n")
+
+    def __init__(self, k: torch.Tensor, v: torch.Tensor, n: int) -> None:
+        self.k, self.v, self.n = k, v, n
+
+    @property
+    def cap(self) -> int:
+        return self.k.shape[1]
+
+
 class KVCache():
+    """Per-user K/V cache.
+
+    KV_STORE=gpu (default) keeps the original GPU-resident cache.
+    KV_STORE=host is config B: K/V live in pinned host memory, each layer's cached
+    prefix is copied to the GPU when needed, and only new rows are written back.
+    KV_PREFETCH=1 (host only) copies all layers on a side stream up front so the
+    copies overlap with compute; otherwise each layer's copy is issued on the
+    current stream right before that layer (no overlap, upper bound).
+    KV_MAX_GB overrides the capacity; KV_HEADROOM is the spare fraction of rows
+    reserved per host entry so appends rarely reallocate.
+    """
+
     def __init__(self, max_bytes: int):
+        self.store = os.environ.get("KV_STORE", "gpu")
+        assert self.store in ("gpu", "host"), f"unknown KV_STORE={self.store}"
+        if "KV_MAX_GB" in os.environ:
+            max_bytes = int(float(os.environ["KV_MAX_GB"]) * 2**30)
+        self.prefetch = self.store == "host" and os.environ.get("KV_PREFETCH", "0") == "1"
+        self.headroom = float(os.environ.get("KV_HEADROOM", "0.25"))
+        self._pin = torch.cuda.is_available()
         self._dict, self._bytes, self._max_bytes = OrderedDict(), 0, max_bytes
         self._lock = threading.Lock()
         self._tls = threading.local()
         self.hit = self.tot = self.evictions = 0
-    
+        self.h2d_bytes = self.d2h_bytes = self.regrows = 0
+        _kv_logger.warning(
+            f"KVCache store={self.store} prefetch={int(self.prefetch)} "
+            f"max_bytes={max_bytes} headroom={self.headroom}"
+        )
+
+    @staticmethod
+    def _len(e):
+        return e.n if isinstance(e, _HostEntry) else e[0].shape[1]
+
     @staticmethod
     def _nbytes(e):
         # bytes of a entry = number of elements * bytes per element * 2
+        if isinstance(e, _HostEntry):
+            # count valid rows only, so eviction behaves like the GPU store
+            return e.n * (e.k.shape[0] * e.k.shape[2] + e.v.shape[0] * e.v.shape[2]) * e.k.element_size()
         return e[0].numel() * e[0].element_size() * 2
-    
+
+    def _evict(self):
+        while self._bytes > self._max_bytes and len(self._dict) > 1:
+            _, ev = self._dict.popitem(last=False)
+            self._bytes -= self._nbytes(ev)
+            self.evictions += 1
+
     def length(self, uid):
         e = self._dict.get(uid)
-        return e[0].shape[1] if e is not None else 0 # the shape[1] of k
-    
+        return self._len(e) if e is not None else 0
+
     def clear(self):
         with self._lock:
             self._dict.clear()
             self._bytes = 0
             self.hit = self.tot = self.evictions = 0
-    
+            self.h2d_bytes = self.d2h_bytes = self.regrows = 0
+
+    def stats(self) -> str:
+        with self._lock:
+            if self.store == "host":
+                alloc = sum((e.k.numel() + e.v.numel()) * e.k.element_size() for e in self._dict.values())
+            else:
+                alloc = self._bytes
+            return (
+                f"hit={self.hit} tot={self.tot} evictions={self.evictions} bytes={self._bytes} "
+                f"store={self.store} prefetch={int(self.prefetch)} alloc_bytes={alloc} "
+                f"h2d_bytes={self.h2d_bytes} d2h_bytes={self.d2h_bytes} regrows={self.regrows}"
+            )
+
     def update(self, uid, k, v):
         with self._lock:
             old = self._dict.get(uid)
@@ -72,12 +145,48 @@ class KVCache():
             self._dict[uid] = (k, v)
             self._dict.move_to_end(uid)
             self._bytes += self._nbytes((k, v))
-            while self._bytes > self._max_bytes and len(self._dict) > 1:
-                # print("pop kv cache")
-                _, ev = self._dict.popitem(last=False)
-                self._bytes -= self._nbytes(ev)
-                self.evictions += 1
-                
+            self._evict()
+
+    def _update_host(self, uid, start, end, hk, hv, base):
+        # hk/hv hold rows [start, end) of every layer. For a miss (start == 0) they are
+        # already sized with headroom and become the entry itself.
+        with self._lock:
+            old = self._dict.get(uid)
+            if old is not None and old.n >= end:
+                return
+            if start == 0:
+                new = _HostEntry(hk, hv, end)
+            else:
+                if old is not None and old.n >= start:
+                    base = old
+                if base is None or base.n < start:
+                    return  # rows [0, start) are gone; skip like a lost race
+                if base is old and old.cap >= end:
+                    a = old.n - start  # rows [start, old.n) are already there
+                    old.k[:, old.n:end].copy_(hk[:, a:])
+                    old.v[:, old.n:end].copy_(hv[:, a:])
+                    self._bytes -= self._nbytes(old)
+                    old.n = end
+                    self._bytes += self._nbytes(old)
+                    self._dict.move_to_end(uid)
+                    self._evict()
+                    return
+                cap = int(end * (1 + self.headroom)) + 1
+                k = torch.empty((hk.shape[0], cap, hk.shape[2]), dtype=hk.dtype, pin_memory=self._pin)
+                v = torch.empty((hv.shape[0], cap, hv.shape[2]), dtype=hv.dtype, pin_memory=self._pin)
+                k[:, :start].copy_(base.k[:, :start])
+                v[:, :start].copy_(base.v[:, :start])
+                k[:, start:end].copy_(hk)
+                v[:, start:end].copy_(hv)
+                new = _HostEntry(k, v, end)
+                self.regrows += 1
+            if old is not None:
+                self._bytes -= self._nbytes(old)
+            self._dict[uid] = new
+            self._dict.move_to_end(uid)
+            self._bytes += self._nbytes(new)
+            self._evict()
+
     def plan(self, user_ids, uih_lens):
         ents, cached = [], []
         with self._lock:
@@ -86,7 +195,7 @@ class KVCache():
                 if e is not None:
                     self._dict.move_to_end(u)
                     ents.append(e)
-                    cached.append(min(e[0].shape[1], n))
+                    cached.append(min(self._len(e), n))
                 else:
                     ents.append(None)
                     cached.append(0)
@@ -96,15 +205,54 @@ class KVCache():
         return cached, ents
 
     def gather(self, i, ents, cached_lens, like, dk, dv):   # 取代 load()，不碰 layer
+        if self.store == "host":
+            return self._gather_host(i, ents, cached_lens, like, dk, dv)
         k = [e[0][i, :c] for e, c in zip(ents, cached_lens) if c]
         v = [e[1][i, :c] for e, c in zip(ents, cached_lens) if c]
         return (torch.cat(k) if k else like.new_empty((0, dk)),
                 torch.cat(v) if v else like.new_empty((0, dv)))
 
-    def prepare(self, kv_out, user_ids, uih_lens, full_lens):          # 只做 stack，不放進字典
+    def _gather_host(self, i, ents, cached_lens, like, dk, dv):
+        # Copy layer i's cached prefix of every hit user from host to one jagged GPU tensor.
+        dt = next((e.k.dtype for e, c in zip(ents, cached_lens) if c), like.dtype)
+        tot = sum(cached_lens)
+        k = torch.empty((tot, dk), dtype=dt, device=like.device)
+        v = torch.empty((tot, dv), dtype=dt, device=like.device)
+        o = 0
+        for e, c in zip(ents, cached_lens):
+            if c:
+                k[o:o + c].copy_(e.k[i, :c], non_blocking=True)
+                v[o:o + c].copy_(e.v[i, :c], non_blocking=True)
+                o += c
+        with self._lock:
+            self.h2d_bytes += (k.numel() + v.numel()) * k.element_size()
+        return k, v
+
+    def prefetch_all(self, num_layers, ents, cached_lens, like, dk, dv):
+        # Issue every layer's host-to-GPU copy on a per-thread side stream; the caller
+        # waits on layer i's event right before layer i, so copies overlap compute.
+        side = getattr(self._tls, "stream", None)
+        if side is None:
+            side = self._tls.stream = torch.cuda.Stream(device=like.device)
+        main = torch.cuda.current_stream(like.device)
+        out = []
+        for i in range(num_layers):
+            with torch.cuda.stream(side):
+                k, v = self._gather_host(i, ents, cached_lens, like, dk, dv)
+                ev = torch.cuda.Event()
+                ev.record(side)
+            # k, v were allocated on the side stream and are used on main
+            k.record_stream(main)
+            v.record_stream(main)
+            out.append((k, v, ev))
+        return out
+
+    def prepare(self, kv_out, user_ids, uih_lens, full_lens, cached_lens=None, ents=None):          # 只做 stack，不放進字典
         offs = [0]
         for n in full_lens:
             offs.append(offs[-1] + n)
+        if self.store == "host":
+            return self._prepare_host(kv_out, user_ids, uih_lens, offs, cached_lens, ents)
         pending = []
         for i, uid in enumerate(user_ids):
             if uih_lens[i] > self.length(uid):
@@ -114,12 +262,42 @@ class KVCache():
                                 torch.stack([v[s:e] for _, v in kv_out])))
         return pending
 
+    def _prepare_host(self, kv_out, user_ids, uih_lens, offs, cached_lens, ents):
+        # Start the GPU-to-host copy of only the rows the cache does not have yet.
+        # The copies finish before finish() runs (it follows a stream synchronize).
+        L = len(kv_out)
+        dk, dv = kv_out[0][0].shape[1], kv_out[0][1].shape[1]
+        dt = kv_out[0][0].dtype
+        pending, nbytes = [], 0
+        for i, uid in enumerate(user_ids):
+            end = uih_lens[i]
+            if end <= self.length(uid):
+                continue
+            start = cached_lens[i] if cached_lens is not None else 0
+            base = ents[i] if (ents is not None and start) else None
+            rows = end - start
+            cap = int(end * (1 + self.headroom)) + 1 if start == 0 else rows
+            hk = torch.empty((L, cap, dk), dtype=dt, pin_memory=self._pin)
+            hv = torch.empty((L, cap, dv), dtype=dt, pin_memory=self._pin)
+            s = offs[i]
+            for j, (k, v) in enumerate(kv_out):
+                hk[j, :rows].copy_(k[s + start:s + end], non_blocking=True)
+                hv[j, :rows].copy_(v[s + start:s + end], non_blocking=True)
+            pending.append((uid, start, end, hk, hv, base))
+            nbytes += rows * L * (dk + dv) * hk.element_size()
+        with self._lock:
+            self.d2h_bytes += nbytes
+        return pending
+
     def stash(self, pending, held):                         # held：讓用到的 entry 活到 finish()
         self._tls.pending, self._tls.held = pending, held
 
     def finish(self):                                       # 必須在 stream synchronize 之後呼叫
-        for uid, k, v in getattr(self._tls, "pending", []):
-            self.update(uid, k, v)
+        for item in getattr(self._tls, "pending", []):
+            if self.store == "host":
+                self._update_host(*item)
+            else:
+                self.update(*item)
         self._tls.pending, self._tls.held = [], []
             
 class STU(HammerModule, abc.ABC):
@@ -596,8 +774,10 @@ class STUStack(STU):
                 kv_out=kv_out
             )
         if use_cache:
-            self.kv_cache.stash(
-                self.kv_cache.prepare(kv_out, user_ids, uih_lens, full_lens), [])
+            torch.cuda.nvtx.range_push("kv writeback")
+            pending = self.kv_cache.prepare(kv_out, user_ids, uih_lens, full_lens)
+            torch.cuda.nvtx.range_pop()
+            self.kv_cache.stash(pending, [])
         return x
 
     def cached_forward(
@@ -618,16 +798,35 @@ class STUStack(STU):
         # print(f'IN STUStack CACHED_FORWARD')
         # breakpoint()
         kv_out = []
-        for i, layer in enumerate(self._stu_layers):
-            k_cache, v_cache = self.kv_cache.gather(
-                i,
+        pre = None
+        if self.kv_cache.prefetch:
+            l0 = self._stu_layers[0]
+            torch.cuda.nvtx.range_push("kv prefetch")
+            pre = self.kv_cache.prefetch_all(
+                len(self._stu_layers),
                 kv_entries,
                 cached_lens,
                 delta_x,
-                layer._num_heads * layer._attention_dim,
-                layer._num_heads * layer._hidden_dim
+                l0._num_heads * l0._attention_dim,
+                l0._num_heads * l0._hidden_dim
             )
-            
+            torch.cuda.nvtx.range_pop()
+        for i, layer in enumerate(self._stu_layers):
+            if pre is not None:
+                k_cache, v_cache, ev = pre[i]
+                torch.cuda.current_stream().wait_event(ev)
+            else:
+                torch.cuda.nvtx.range_push("kv gather")
+                k_cache, v_cache = self.kv_cache.gather(
+                    i,
+                    kv_entries,
+                    cached_lens,
+                    delta_x,
+                    layer._num_heads * layer._attention_dim,
+                    layer._num_heads * layer._hidden_dim
+                )
+                torch.cuda.nvtx.range_pop()
+
             delta_x = layer.cached_forward(  # pyre-ignore [29]
                 delta_x=delta_x,
                 num_targets=num_targets,
@@ -641,5 +840,8 @@ class STUStack(STU):
                 kv_out=kv_out
             )
                 
-        self.kv_cache.stash(self.kv_cache.prepare(kv_out, user_ids, uih_lens, full_lens), kv_entries)
+        torch.cuda.nvtx.range_push("kv writeback")
+        pending = self.kv_cache.prepare(kv_out, user_ids, uih_lens, full_lens, cached_lens, kv_entries)
+        torch.cuda.nvtx.range_pop()
+        self.kv_cache.stash(pending, kv_entries)
         return delta_x

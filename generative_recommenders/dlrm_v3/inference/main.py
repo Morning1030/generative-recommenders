@@ -885,7 +885,7 @@ def run(
             lg.StartTest(sut, qsl, settings)
             runner.finish()
             kv = model_family.dense.get_kv_cache()
-            logger.warning(f"kv-cache hit={kv.hit} tot={kv.tot} evictions={kv.evictions} bytes={kv._bytes}")
+            logger.warning(f"kv-cache {kv.stats()}")
             # pyrefly: ignore [bad-assignment]
             final_results["took"] = time.time() - ds.last_loaded
             lg.DestroyQSL(qsl)
