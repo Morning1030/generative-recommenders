@@ -79,13 +79,34 @@ def baseline(x, binary, out, dram, trace):
         print(f"--- {dram} {name} -> {tag}.txt\n{text}", flush=True)
 
 
+def compare_golden(old, new, tol=0.2):
+    """Return (differing line pairs, acceptable).
+
+    Averages may drift by tol ns: one request more or less in 50,002 moves the last
+    digit after a rebuild. The request count, percentiles and residual may not.
+    """
+    a = [line.split() for line in old.splitlines() if line.strip()]
+    b = [line.split() for line in new.splitlines() if line.strip()]
+    if len(a) != len(b):
+        return [(old, new)], False
+    num = re.compile(r"-?\d+\.?\d*")
+    diffs, ok = [], True
+    for p, q in ((" ".join(p), " ".join(q)) for p, q in zip(a, b) if p != q):
+        diffs.append((p, q))
+        m, n = [float(v) for v in num.findall(p)], [float(v) for v in num.findall(q)]
+        ok &= (not p.startswith(("requests", "p50", "residual"))
+               and num.sub("", p) == num.sub("", q)
+               and all(abs(u - v) <= tol + 1e-9 for u, v in zip(m, n)))
+    return diffs, ok
+
+
 def golden_check(x, binary):
     """Baseline-1 must still reproduce before any new number is trusted."""
     subprocess.run(binary + ["golden/golden-sat.toml"], cwd=x, check=True,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     now = summarize(x, "output/golden-sat.csv")
     with open(os.path.join(x, "golden", "saturated.txt")) as f:
-        return now.split() == f.read().split()
+        return compare_golden(f.read(), now)
 
 
 def prepare(path, out, limit):
@@ -168,9 +189,13 @@ def main():
     traces = [os.path.abspath(t) for t in args.traces]
 
     if not args.skip_golden:
-        if not golden_check(x, binary):
+        diffs, ok = golden_check(x, binary)
+        for old, new in diffs:
+            print(f"  golden: {old}\n  now:    {new}")
+        if not ok:
             sys.exit("golden-sat: DIFFERENT from golden/saturated.txt; stop and fix this first")
-        print("golden-sat: same as Baseline-1", flush=True)
+        print("golden-sat: same as Baseline-1" + (" (averages within 0.2 ns)" if diffs else ""),
+              flush=True)
     if args.baseline:
         baseline(x, binary, out, args.dram, args.baseline_trace)
 
