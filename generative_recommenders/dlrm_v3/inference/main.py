@@ -848,6 +848,7 @@ def run(
         torch.cuda.nvtx.range_pop()
 
     # official run
+    model_family.dense.model.clear_kv_cache()  # drop K/V cached during the LoadGen warmup
     torch.cuda.profiler.start()
     torch.cuda.nvtx.range_push("DLRMv3::Official Run")
     try:
@@ -883,6 +884,8 @@ def run(
             )
             lg.StartTest(sut, qsl, settings)
             runner.finish()
+            kv = model_family.dense.get_kv_cache()
+            logger.warning(f"kv-cache hit={kv.hit} tot={kv.tot} evictions={kv.evictions} bytes={kv._bytes}")
             # pyrefly: ignore [bad-assignment]
             final_results["took"] = time.time() - ds.last_loaded
             lg.DestroyQSL(qsl)
