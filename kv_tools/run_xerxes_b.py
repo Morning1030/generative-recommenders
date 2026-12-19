@@ -24,6 +24,12 @@ floor set by DRAM. The estimate is the larger of the two:
 
 "CXL 3.0 x8" here means its link speed only: no 256 B flits, no peer-to-peer.
 
+Needs patch_xerxes_clock.py applied to the Xerxes checkout. Without it the DRAM
+clock advances per simulator event instead of per ns, which fixes every write at
+about 8 ns and makes all DRAM times wrong. The script refuses to start without
+the patch, and checks in every run that both clocks agree. Only the golden check
+uses the old clock, because that is how Baseline-1 was frozen.
+
 --split-rw times a batch's reads and writes separately. Reads hold up the
 inference; writes can go out in the background. It also matters for accuracy:
 the device acknowledges a write on arrival, before DRAM has taken it, so a
@@ -66,8 +72,37 @@ def generate(x, toml, trace, dram, extra):
            "--max-clock", "2000000000"] + extra
     if cfg:
         gen += ["--ramulator-config", cfg]
+    text = subprocess.run(gen, cwd=x, check=True, stdout=subprocess.PIPE,
+                          universal_newlines=True).stdout
+    # 0 = memory follows simulated time (patch_xerxes_clock.py)
+    text, n = re.subn(r"(?m)^clock_granu = \d+$", "clock_granu = 0", text)
+    if n != 1:
+        sys.exit("configs/aim-multi.py did not write one clock_granu line")
     with open(toml, "w") as f:
-        subprocess.run(gen, cwd=x, check=True, stdout=f)
+        f.write(text)
+
+
+def check_patch(x, binary):
+    main_cc = os.path.join(x, "main.cc")
+    with open(main_cc) as f:
+        if "next_event_tick" not in f.read():
+            sys.exit(f"Xerxes still has the old memory clock. Run:\n"
+                     f"  python3 {os.path.join(HERE, 'patch_xerxes_clock.py')} {x}\n"
+                     f"  cmake --build {os.path.join(x, 'build')} --target Xerxes")
+    exe = os.path.join(x, binary[0])
+    if os.path.isfile(exe) and os.path.getmtime(exe) < os.path.getmtime(main_cc):
+        sys.exit("Xerxes is patched but not rebuilt. Run:\n"
+                 f"  cmake --build {os.path.join(x, 'build')} --target Xerxes")
+
+
+def clock_ratio(text):
+    """Time the DRAM model ran divided by the simulated time; must be 1."""
+    def num(pat):
+        m = re.findall(pat, text)
+        return float(m[-1]) if m else float("nan")
+    gbps = num(r"Bandwidth \(GB/s\): *([0-9.eE+-]+)")
+    dram_ns = num(r"ram cycles: *(\d+)") * num(r"tCK = ([0-9.]+) ns")
+    return dram_ns * gbps / (num(r"Issued packets: *(\d+)") * 64)
 
 
 def last_lines(path, n=5):
@@ -92,6 +127,10 @@ def baseline(x, binary, out, dram, trace):
         if rc:
             sys.exit(f"{dram} {name}: the simulator stopped with code {rc}. End of {tag}.err:\n"
                      + last_lines(tag + ".err"))
+        with open(tag + ".err", errors="replace") as f:
+            ratio = clock_ratio(f.read())
+        if not abs(ratio - 1) < 0.02:
+            sys.exit(f"{dram} {name}: the memory clock ran {ratio:.2f}x the simulated time")
         text = summarize(x, tag + ".csv")
         with open(tag + ".txt", "w") as f:
             f.write(text)
@@ -196,6 +235,9 @@ def run(x, binary, out, dram, part, width):
         problems.append(f"out of range {oor:.0f}")
     if not bw > 0:
         problems.append("no bandwidth in the output")
+    ratio = clock_ratio(text)
+    if not abs(ratio - 1) < 0.02:
+        problems.append(f"memory clock ran {ratio:.2f}x the simulated time")
     ms = lines * 64 / bw / 1e6 if bw > 0 else float("nan")
     # Writes acknowledged to the host but still refused by DRAM when the run ended.
     left = num(r"ram retry: *(\d+)")
@@ -206,7 +248,7 @@ def run(x, binary, out, dram, part, width):
         problems.append(f"{left:.0f} writes had not reached DRAM; use --split-rw")
     ms *= part["total"] / lines
     return dict(trace=name, dram=dram, width=width, ns_per_pkt=WIDTHS.get(width, ""), lines=lines,
-                total_lines=part["total"], writes_left=left,
+                total_lines=part["total"], writes_left=left, clock_ratio=ratio,
                 gbps=bw, ms=ms, avg_lat_ns=num(r"Average latency \(ns\): *([0-9.eE+-]+)", agg),
                 wall_s=wall, problems="; ".join(problems))
 
@@ -237,6 +279,7 @@ def main():
     binary = shlex.split(args.binary)
     traces = [os.path.abspath(t) for t in args.traces]
 
+    check_patch(x, binary)
     if not args.skip_golden:
         diffs, ok = golden_check(x, binary)
         for old, new in diffs:
