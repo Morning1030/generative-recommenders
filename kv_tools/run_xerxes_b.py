@@ -24,9 +24,18 @@ floor set by DRAM. The estimate is the larger of the two:
 
 "CXL 3.0 x8" here means its link speed only: no 256 B flits, no peer-to-peer.
 
+--split-rw times a batch's reads and writes separately. Reads hold up the
+inference; writes can go out in the background. It also matters for accuracy:
+the device acknowledges a write on arrival, before DRAM has taken it, so a
+mixed run does not show when DRAM is too slow for the writes. In a split run
+the writes DRAM has not accepted by the end are charged at the rate it did.
+Only the first WRITE_SAMPLE writes are simulated and scaled up, because the
+device's backlog of waiting writes gets very slow to simulate when it is long.
+
 Run from anywhere:
   python3 run_xerxes_b.py --xerxes ~/Xerxes --lines 1000000 traces/batch0141.trace   # smoke
   python3 run_xerxes_b.py --xerxes ~/Xerxes traces/batch*.trace                      # full
+  python3 run_xerxes_b.py --xerxes ~/Xerxes --split-rw traces/batch0141-cap*.trace   # R and W apart
 """
 
 import argparse
@@ -42,6 +51,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 WIDTHS = {256: 3, 512: 2, 576: 1}          # bus width in bits -> ns per 72 B packet
 REAL = (("CXL 2.0 x8", 2.25), ("CXL 3.0 x8", 1.125))
+WRITE_SAMPLE = 200000                      # writes simulated per trace with --split-rw
 HERE = os.path.dirname(os.path.abspath(__file__))
 DRAMS = {  # name -> (Ramulator config, device capacity in GiB); None = aim-multi.py's default
     "ddr5-4800": (os.path.join(HERE, "ramulator", "ddr5_4800_2ch.yaml"), 64),
@@ -118,24 +128,42 @@ def golden_check(x, binary):
         return compare_golden(f.read(), now)
 
 
-def prepare(path, out, limit):
-    """Return (trace path, lines, R lines); with a limit, write the first lines to out."""
+def prepare(path, out, limit, split):
+    """Return the runs a trace needs: dicts of name, path, kind, lines to simulate, total lines."""
     name = os.path.splitext(os.path.basename(path))[0]
-    if limit:
-        name += f"-first{limit}"
-        dst = os.path.join(out, name + ".trace")
+    if not split:
+        if limit:
+            name += f"-first{limit}"
+            dst = os.path.join(out, name + ".trace")
+            with open(path) as f, open(dst, "w") as g:
+                g.writelines(itertools.islice(f, limit))
+            path = dst
+        n = r = 0
+        with open(path) as f:
+            for line in f:
+                n += 1
+                r += " R " in line
+        return [dict(name=name, path=os.path.abspath(path), kind="RW", lines=n, total=n, reads=r)]
+
+    parts = []
+    for kind, cap in (("R", limit), ("W", min(limit or WRITE_SAMPLE, WRITE_SAMPLE))):
+        dst = os.path.join(out, f"{name}-{kind}.trace")
+        n = total = 0
         with open(path) as f, open(dst, "w") as g:
-            g.writelines(itertools.islice(f, limit))
-        path = dst
-    n = r = 0
-    with open(path) as f:
-        for line in f:
-            n += 1
-            r += " R " in line
-    return name, os.path.abspath(path), n, r
+            for line in f:
+                if (" R " in line) == (kind == "R"):
+                    total += 1
+                    if not cap or n < cap:
+                        g.write(line)
+                        n += 1
+        if n:
+            parts.append(dict(name=f"{name}-{kind}", path=dst, kind=kind, lines=n, total=total,
+                              reads=total if kind == "R" else 0))
+    return parts
 
 
-def run(x, binary, out, dram, name, trace, lines, width):
+def run(x, binary, out, dram, part, width):
+    name, trace, lines = part["name"], part["path"], part["lines"]
     tag = os.path.join(out, f"{name}-{dram}-w{width}")
     generate(x, tag + ".toml", trace, dram,
              ["--mode", "sat", "--bus-width", str(width), "--log", "/dev/null"])
@@ -169,7 +197,16 @@ def run(x, binary, out, dram, name, trace, lines, width):
     if not bw > 0:
         problems.append("no bandwidth in the output")
     ms = lines * 64 / bw / 1e6 if bw > 0 else float("nan")
+    # Writes acknowledged to the host but still refused by DRAM when the run ended.
+    left = num(r"ram retry: *(\d+)")
+    if part["kind"] == "W" and 0 < left < lines:
+        ms *= lines / (lines - left)
+        bw *= (lines - left) / lines
+    elif part["kind"] == "RW" and left > 0.001 * lines:
+        problems.append(f"{left:.0f} writes had not reached DRAM; use --split-rw")
+    ms *= part["total"] / lines
     return dict(trace=name, dram=dram, width=width, ns_per_pkt=WIDTHS.get(width, ""), lines=lines,
+                total_lines=part["total"], writes_left=left,
                 gbps=bw, ms=ms, avg_lat_ns=num(r"Average latency \(ns\): *([0-9.eE+-]+)", agg),
                 wall_s=wall, problems="; ".join(problems))
 
@@ -182,6 +219,9 @@ def main():
     ap.add_argument("--binary", default="build/Xerxes", help="simulator, relative to --xerxes")
     ap.add_argument("--out", default="kv_xerxes_out", help="directory for configs and results")
     ap.add_argument("--lines", type=int, default=0, help="only the first N lines (smoke test)")
+    ap.add_argument("--split-rw", action="store_true",
+                    help="time reads and writes separately; --lines then applies to each, and "
+                         "times are scaled to the whole batch")
     ap.add_argument("--jobs", type=int, default=3, help="simulations to run at the same time")
     ap.add_argument("--dram", choices=sorted(DRAMS), default="ddr5-4800")
     ap.add_argument("--baseline", action="store_true",
@@ -208,11 +248,9 @@ def main():
     if args.baseline:
         baseline(x, binary, out, args.dram, args.baseline_trace)
 
-    todo = [prepare(t, out, args.lines) for t in traces]
-    info = {n: (k, r) for n, _, k, r in todo}
+    todo = [p for t in traces for p in prepare(t, out, args.lines, args.split_rw)]
     with ThreadPoolExecutor(args.jobs) as pool:
-        futs = [pool.submit(run, x, binary, out, args.dram, n, p, k, w)
-                for n, p, k, _ in todo for w in WIDTHS]
+        futs = [pool.submit(run, x, binary, out, args.dram, p, w) for p in todo for w in WIDTHS]
         res = []
         for f in futs:
             r = f.result()
@@ -230,10 +268,10 @@ def main():
     print(f"{'trace':28}{'R MB':>8}{'W MB':>8}{'3 ns':>8}{'2 ns':>8}{'1 ns':>8}"
           + "".join(f"{n:>18}" for n, _ in REAL))
     bad = False
-    for n, _, _, _ in todo:
+    for p in todo:
+        n, k, rd = p["name"], p["total"], p["reads"]
         t = {r["ns_per_pkt"]: r["ms"] for r in res if r["trace"] == n}
         bad |= any(r["problems"] for r in res if r["trace"] == n)
-        k, rd = info[n]
         cells = ""
         for _, ns in REAL:
             link, floor = t[3] * ns / 3, t[1]
@@ -244,6 +282,8 @@ def main():
         if abs(t[3] / ideal - 1) > 0.02 and rd in (0, k):
             print(f"  note: the 3 ns run is not link-bound ({t[3]:.2f} ms, link alone {ideal:.2f});"
                   " DRAM limits every speed here")
+        if p["lines"] < k:
+            print(f"  scaled from the first {p['lines']} of {k} lines")
     print(f"\nresults -> {res_csv}")
     if bad:
         sys.exit("some runs failed a check (see above); do not use those numbers")
