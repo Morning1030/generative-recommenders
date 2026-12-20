@@ -13,9 +13,10 @@ Inputs are the results.csv of three runs on the same traces and the same DRAM:
 Left out, because it is the same in B and C: the rest of each layer on the GPU, users that
 miss, and their K/V written to CXL in the background.
 
-The GPU attention time of B is not simulated. --gpu-attn-ms is the time per hit user; the
+The GPU attention time of B is measured, not simulated: pass the csv of gpu_attn.py, run on
+the GPU in question, as --gpu. Without it, --gpu-attn-ms is used for every hit user; its
 default, 1.94 ms, was measured on an A100 (2,048 candidates, 7,000 history rows, batch of
-8), not on the L40S that produced the traces. Pass a measured value when there is one.
+8), not on the L40S that produced the traces.
 
 Two schedules, which bracket a real one:
   serial   every step waits for the one before: B = K/V + GPU, C = in + PNM + out
@@ -23,7 +24,8 @@ Two schedules, which bracket a real one:
            ahead a layer, because the next q depends on this layer's result, so it only
            streams user after user within a layer. DRAM contention is ignored: optimistic.
 
-  python3 compare_b_c.py --b cap_ddr5_map/results.csv --link c_link/results.csv --pnm pnm_c/results.csv
+  python3 compare_b_c.py --b cap_ddr5_map/results.csv --link c_link/results.csv --pnm pnm_c/results.csv \\
+      --gpu gpu_attn_l40s.csv
 """
 
 import argparse
@@ -55,16 +57,23 @@ def main():
     for name in ("b", "link", "pnm"):
         ap.add_argument("--" + name, required=True)
     ap.add_argument("--gpu-attn-ms", type=float, default=1.94, help="GPU attention per hit user in config B")
+    ap.add_argument("--gpu", help="csv of gpu_attn.py: measured attention time of the same batches")
     ap.add_argument("--dram", default="ddr5-4800")
     ap.add_argument("--out", default="b_vs_c.csv")
     a = ap.parse_args()
     b, link, pnm = read(a.b), read(a.link), read(a.pnm)
+    measured = {r["work"]: r for r in read(a.gpu)} if a.gpu else None
 
     out = []
     for p in pnm:
         base, mem = p["work"][:-len("-C")], f"{a.dram}-{p['mapping']}"
         hits, L, pn = int(p["hits"]), int(p["layers"]), float(p["batch_ms"])
         gpu = hits * a.gpu_attn_ms
+        if measured is not None:
+            m = measured.get(p["work"])
+            if not m or int(m["hits"]) != hits or int(m["layers"]) != L:
+                sys.exit(f"{a.gpu}: no measurement of {p['work']} with {hits} hits and {L} layers")
+            gpu = float(m["attn_ms"])
         for name, ns in LINKS:
             kv = link_ms(b, base + "-R", mem, ns)
             qi, oo = link_ms(link, base + "-C-W", mem, ns), link_ms(link, base + "-C-R", mem, ns)
@@ -76,7 +85,9 @@ def main():
     cols = (("K/V", "b_kv_ms"), ("GPU", "b_gpu_ms"), ("in", "c_in_ms"), ("PNM", "c_pnm_ms"), ("out", "c_out_ms"),
             ("B serial", "b_serial_ms"), ("C serial", "c_serial_ms"), ("B overl.", "b_overlap_ms"),
             ("C overl.", "c_overlap_ms"))
-    print(f"ms per batch, hit users' attention only; GPU attention {a.gpu_attn_ms} ms per hit user")
+    source = (f"measured on {next(iter(measured.values()))['gpu']}" if measured else
+              f"{a.gpu_attn_ms} ms per hit user, not measured on these batches")
+    print(f"ms per batch, hit users' attention only; GPU attention: {source}")
     print(f"{'batch':18}{'hits':>5} {'link':11}{'PNM design':>11}" + "".join(f"{c:>9}" for c, _ in cols)
           + f"{'C/B serial':>12}{'C/B overl.':>12}")
     for r in sorted(out, key=lambda r: (r["link"], r["hits"], r["batch"], r["mapping"], r["design"])):

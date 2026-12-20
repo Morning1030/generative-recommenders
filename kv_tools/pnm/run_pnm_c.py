@@ -48,6 +48,7 @@ DESIGNS = {"2x128x128": 2, "4x128x128": 4, "8x128x128": 8}   # name -> arrays (O
 MAPPERS = {"mop4clxor": "MOP4CLXOR", "robaracoch": "RoBaRaCoCh"}
 # channels, DRAM MHz, bytes per request, ns per DRAM clock
 MEM = {"ddr5": (4, 2400, 64, 0.416), "hbm2": (32, 1200, 32, 0.833)}
+PEAK_GBS = {"ddr5": 76.8, "hbm2": 614.4}                      # pins x transfer rate, before refresh and turnarounds
 ACC = 4                                                       # bytes of a score or accumulator on chip
 
 
@@ -141,7 +142,7 @@ def simulate(a, base, home, out, name, work, design, cores, mem, dram_yaml):
     reads, writes, flop = expected(work, req)
     peak = 2 * WIDTH * WIDTH * cores * MHZ / 1e6
     row = dict(work=name, design=design, mapping=a.mapping if mem == "ddr5" else "", hits=len(work["users"]),
-               layers=work["layers"], peak_tflops=peak)
+               layers=work["layers"], peak_tflops=peak, dram_peak_gbs=PEAK_GBS[mem])
     done = re.search(r"Simulation Finished at (\d+) cycle", text)
     if rc != 0 or not done:
         end = " ".join(text.split("\n")[-4:]).strip()
@@ -178,7 +179,8 @@ def simulate(a, base, home, out, name, work, design, cores, mem, dram_yaml):
 def show(r):
     if "batch_ms" not in r:
         return f"{r['work']:24} {r['design']:>10}  FAILED: {r['problems']}"
-    limit = "arrays" if r["batch_ms"] < 1.05 * r["compute_floor_ms"] else "DRAM"
+    limit = ("arrays" if r["batch_ms"] < 1.05 * r["compute_floor_ms"] else
+             "DRAM" if r["dram_gbs"] > 0.85 * r["dram_peak_gbs"] else "waits")
     return (f"{r['work']:24} {r['design']:>10} {r['hits']:5d} {r['batch_ms']:9.2f} {r['compute_floor_ms']:9.2f} "
             f"{limit:>7} {r['effective_tflops']:7.1f} {r['dram_gbs']:6.1f} {r['array_util_pct']:6.1f} "
             f"{r['silu_util_pct']:6.1f} {r['row_conflict_pct']:6.1f}  {r['problems'] or 'OK'}")
@@ -252,6 +254,8 @@ def main():
         w.writeheader()
         w.writerows(rows)
     print("\n'batch ms' = PNM time for all layers of the batch's hits; 'arrays ms' = the same if DRAM were free."
+          "\nlimit: 'arrays' within 5% of that; 'DRAM' bandwidth above 85% of the peak; 'waits' neither: the arrays "
+          "wait although the DRAM has bandwidth left"
           f"\nresults -> {path}")
     if any(r["problems"] for r in rows):
         sys.exit("some runs failed a check (see above); do not use those numbers")
