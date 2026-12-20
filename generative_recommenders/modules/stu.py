@@ -17,11 +17,12 @@
 # pyre-strict
 import abc
 import atexit
+import bisect
 import logging
 import os
 import threading
 import time
-from collections import OrderedDict
+from collections import deque, OrderedDict
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
 
@@ -104,18 +105,88 @@ _TRACE: Optional[_KVTrace] = (
 )
 
 
+class _Slot:
+    """A piece of a _PinnedPool. It goes back to the pool when its last reference is dropped.
+
+    Every batch holds the entries it reads or writes until its GPU stream is
+    synchronized (stash/finish), so a slot is never reused under a running copy.
+    """
+
+    __slots__ = ("pool", "chunk", "start", "end")
+
+    def __init__(self, pool: "_PinnedPool", chunk: int, start: int, end: int) -> None:
+        self.pool, self.chunk, self.start, self.end = pool, chunk, start, end
+
+    def __del__(self) -> None:
+        # No lock: this can run anywhere, and deque.append is atomic.
+        self.pool.returned.append((self.chunk, self.start, self.end))
+
+
+class _PinnedPool:
+    """Pinned host memory allocated once, so a new user costs no cudaHostAlloc (KV_PREALLOC_GB).
+
+    First fit over a sorted list of free pieces; returned pieces merge with their
+    neighbours. If nothing fits, the caller falls back to a normal pinned allocation.
+    """
+
+    CHUNK = 4 * 2**30   # a power of two: PyTorch's pinned allocator rounds sizes up to one
+    ALIGN = 4096
+
+    def __init__(self, total_bytes: int, pin: bool) -> None:
+        size = min(self.CHUNK, total_bytes)
+        n = -(-total_bytes // size)
+        self.chunks = [torch.empty(size, dtype=torch.uint8, pin_memory=pin) for _ in range(n)]
+        self._free = [(c, 0, size) for c in range(n)]   # (chunk, start, end), sorted
+        self.returned = deque()                         # pieces given back, not merged yet
+        self._lock = threading.Lock()
+        self.taken = self.misses = 0
+
+    def take(self, nbytes: int):
+        """Return (uint8 tensor of nbytes, its slot), or (None, None) if nothing fits."""
+        size = -(-nbytes // self.ALIGN) * self.ALIGN
+        with self._lock:
+            self._merge()
+            for i, (c, start, end) in enumerate(self._free):
+                if end - start >= size:
+                    if end - start == size:
+                        del self._free[i]
+                    else:
+                        self._free[i] = (c, start + size, end)
+                    self.taken += 1
+                    return self.chunks[c][start:start + nbytes], _Slot(self, c, start, start + size)
+            self.misses += 1
+        return None, None
+
+    def available(self) -> int:
+        with self._lock:
+            self._merge()
+            return sum(end - start for _, start, end in self._free)
+
+    def _merge(self) -> None:
+        while self.returned:
+            c, start, end = self.returned.popleft()
+            i = bisect.bisect_left(self._free, (c, start, end))
+            if i < len(self._free) and self._free[i][:2] == (c, end):
+                end = self._free.pop(i)[2]
+            if i and self._free[i - 1][0] == c and self._free[i - 1][2] == start:
+                i -= 1
+                start = self._free.pop(i)[1]
+            self._free.insert(i, (c, start, end))
+
+
 class _HostEntry:
     """K/V of one user in pinned host memory (config B: host memory stands in for CXL).
 
     k, v: [num_layers, cap, dim]; rows [0, n) are valid. Rows below n are never
     overwritten, so a reader that planned with length <= n can copy them while
     another thread appends rows at n and beyond. eid names the entry in KV_TRACE.
+    slot owns the memory of k and v when it comes from the pre-allocated pool.
     """
 
-    __slots__ = ("k", "v", "n", "eid")
+    __slots__ = ("k", "v", "n", "eid", "slot")
 
-    def __init__(self, k: torch.Tensor, v: torch.Tensor, n: int, eid: int = -1) -> None:
-        self.k, self.v, self.n, self.eid = k, v, n, eid
+    def __init__(self, k: torch.Tensor, v: torch.Tensor, n: int, eid: int = -1, slot=None) -> None:
+        self.k, self.v, self.n, self.eid, self.slot = k, v, n, eid, slot
 
     @property
     def cap(self) -> int:
@@ -133,6 +204,9 @@ class KVCache():
     current stream right before that layer (no overlap, upper bound).
     KV_MAX_GB overrides the capacity; KV_HEADROOM is the spare fraction of rows
     reserved per host entry so appends rarely reallocate.
+    KV_PREALLOC_GB (host only, default 0 = off) allocates that much pinned memory once,
+    at the first write during warmup, and places all entries in it.
+    stats() reports the time spent in pinned allocations since the last clear (pin_*).
     """
 
     def __init__(self, max_bytes: int):
@@ -142,7 +216,11 @@ class KVCache():
             max_bytes = int(float(os.environ["KV_MAX_GB"]) * 2**30)
         self.prefetch = self.store == "host" and os.environ.get("KV_PREFETCH", "0") == "1"
         self.headroom = float(os.environ.get("KV_HEADROOM", "0.25"))
+        self.prealloc = int(float(os.environ.get("KV_PREALLOC_GB", "0")) * 2**30)
+        self._pool, self._pool_lock = None, threading.Lock()
         self._pin = torch.cuda.is_available()
+        self._pin_lock = threading.Lock()
+        self._reset_pin_stats()
         self._dict, self._bytes, self._max_bytes = OrderedDict(), 0, max_bytes
         self._lock = threading.Lock()
         self._tls = threading.local()
@@ -152,9 +230,49 @@ class KVCache():
         self._traced_shape = False   # M row written
         _kv_logger.warning(
             f"KVCache store={self.store} prefetch={int(self.prefetch)} "
-            f"max_bytes={max_bytes} headroom={self.headroom} "
+            f"max_bytes={max_bytes} headroom={self.headroom} prealloc={self.prealloc} "
             f"trace={os.environ.get('KV_TRACE', '')}"
         )
+
+    # ---- pinned host memory ----
+    def _reset_pin_stats(self):
+        self.pin_calls = self.pin_slow = 0
+        self.pin_ms = self.pin_max_ms = 0.0
+
+    def _pinned(self, shape, dtype):
+        t = time.perf_counter()
+        x = torch.empty(shape, dtype=dtype, pin_memory=self._pin)
+        ms = (time.perf_counter() - t) * 1e3
+        with self._pin_lock:
+            self.pin_calls += 1
+            self.pin_slow += ms > 1
+            self.pin_ms += ms
+            self.pin_max_ms = max(self.pin_max_ms, ms)
+        return x
+
+    def _get_pool(self):
+        # Created on first use, not in __init__: the model may be built under another
+        # device context, and the first write happens during warmup, before any timing.
+        if self._pool is None and self.prealloc and self.store == "host":
+            with self._pool_lock:
+                if self._pool is None:
+                    t = time.perf_counter()
+                    self._pool = _PinnedPool(self.prealloc, self._pin)
+                    _kv_logger.warning(
+                        f"KVCache pool: {self.prealloc / 2**30:.1f} GiB in {time.perf_counter() - t:.1f} s"
+                    )
+        return self._pool
+
+    def _entry_memory(self, L, cap, dk, dv, dt):
+        """Memory for one entry: k [L, cap, dk], v [L, cap, dv] and the slot that owns it (or None)."""
+        pool = self._get_pool()
+        if pool is not None:
+            esize = torch.empty(0, dtype=dt).element_size()
+            buf, slot = pool.take(L * cap * (dk + dv) * esize)
+            if slot is not None:
+                nk = L * cap * dk * esize
+                return buf[:nk].view(dt).view(L, cap, dk), buf[nk:].view(dt).view(L, cap, dv), slot
+        return self._pinned((L, cap, dk), dt), self._pinned((L, cap, dv), dt), None
 
     # ---- KV_TRACE helpers: no-ops unless KV_TRACE is set ----
     def _tr(self, kind, uid=-1, eid=-1, layer=-1, r0=0, r1=0, aux=""):
@@ -209,6 +327,10 @@ class KVCache():
             self._bytes = 0
             self.hit = self.tot = self.evictions = 0
             self.h2d_bytes = self.d2h_bytes = self.regrows = 0
+            with self._pin_lock:
+                self._reset_pin_stats()
+            if self._pool is not None:
+                self._pool.taken = self._pool.misses = 0
             self._tr("CLEAR")
         if _TRACE is not None:
             _TRACE.flush()
@@ -224,7 +346,11 @@ class KVCache():
             return (
                 f"hit={self.hit} tot={self.tot} evictions={self.evictions} bytes={self._bytes} "
                 f"store={self.store} prefetch={int(self.prefetch)} alloc_bytes={alloc} "
-                f"h2d_bytes={self.h2d_bytes} d2h_bytes={self.d2h_bytes} regrows={self.regrows}"
+                f"h2d_bytes={self.h2d_bytes} d2h_bytes={self.d2h_bytes} regrows={self.regrows} "
+                f"pin_calls={self.pin_calls} pin_slow={self.pin_slow} pin_ms={self.pin_ms:.0f} "
+                f"pin_max_ms={self.pin_max_ms:.1f} pool_gb={self.prealloc / 2**30:g} "
+                f"pool_taken={self._pool.taken if self._pool else 0} "
+                f"pool_misses={self._pool.misses if self._pool else 0}"
             )
 
     def update(self, uid, k, v):
@@ -239,7 +365,7 @@ class KVCache():
             self._bytes += self._nbytes((k, v))
             self._evict()
 
-    def _update_host(self, uid, start, end, hk, hv, base):
+    def _update_host(self, uid, start, end, hk, hv, base, slot=None):
         # hk/hv hold rows [start, end) of every layer. For a miss (start == 0) they are
         # already sized with headroom and become the entry itself.
         # KV_TRACE: every call logs exactly one W row for the rows [start, end) that
@@ -251,7 +377,7 @@ class KVCache():
                 self._tr("W", uid, old.eid, -1, start, end, "dup")
                 return
             if start == 0:
-                new = _HostEntry(hk, hv, end, self._new_eid())
+                new = _HostEntry(hk, hv, end, self._new_eid(), slot)
                 self._tr("N", uid, new.eid, aux=new.cap)
                 self._tr("W", uid, new.eid, -1, 0, end, "new")
             else:
@@ -272,13 +398,12 @@ class KVCache():
                     self._evict()
                     return
                 cap = int(end * (1 + self.headroom)) + 1
-                k = torch.empty((hk.shape[0], cap, hk.shape[2]), dtype=hk.dtype, pin_memory=self._pin)
-                v = torch.empty((hv.shape[0], cap, hv.shape[2]), dtype=hv.dtype, pin_memory=self._pin)
+                k, v, slot = self._entry_memory(hk.shape[0], cap, hk.shape[2], hv.shape[2], hk.dtype)
                 k[:, :start].copy_(base.k[:, :start])
                 v[:, :start].copy_(base.v[:, :start])
                 k[:, start:end].copy_(hk)
                 v[:, start:end].copy_(hv)
-                new = _HostEntry(k, v, end, self._new_eid())
+                new = _HostEntry(k, v, end, self._new_eid(), slot)
                 self._tr("N", uid, new.eid, aux=cap)
                 self._tr("G", uid, new.eid, -1, 0, start, base.eid)
                 self._tr("W", uid, new.eid, -1, start, end, "grow")
@@ -388,14 +513,16 @@ class KVCache():
             start = cached_lens[i] if cached_lens is not None else 0
             base = ents[i] if (ents is not None and start) else None
             rows = end - start
-            cap = int(end * (1 + self.headroom)) + 1 if start == 0 else rows
-            hk = torch.empty((L, cap, dk), dtype=dt, pin_memory=self._pin)
-            hv = torch.empty((L, cap, dv), dtype=dt, pin_memory=self._pin)
+            if start == 0:           # this memory becomes the entry
+                cap = int(end * (1 + self.headroom)) + 1
+                hk, hv, slot = self._entry_memory(L, cap, dk, dv, dt)
+            else:                    # small staging buffer for the appended rows
+                hk, hv, slot = self._pinned((L, rows, dk), dt), self._pinned((L, rows, dv), dt), None
             s = offs[i]
             for j, (k, v) in enumerate(kv_out):
                 hk[j, :rows].copy_(k[s + start:s + end], non_blocking=True)
                 hv[j, :rows].copy_(v[s + start:s + end], non_blocking=True)
-            pending.append((uid, start, end, hk, hv, base))
+            pending.append((uid, start, end, hk, hv, base, slot))
             nbytes += rows * L * (dk + dv) * hk.element_size()
         with self._lock:
             self.d2h_bytes += nbytes
