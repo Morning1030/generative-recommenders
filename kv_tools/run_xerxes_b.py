@@ -12,9 +12,8 @@ whether the simulator itself still behaves as it did when Baseline-1 was frozen.
 --baseline also records the unloaded and saturated latency of the chosen DRAM.
 
 Why three link settings: Xerxes charges a whole number of ns per packet, and a
-64 B read or write is 72 B on the wire (frame_size 8). CXL 2.0 x8 (32 B/ns)
-needs 2.25 ns and CXL 3.0 x8 (64 B/ns) needs 1.125 ns, neither of which a 1 ns
-clock can express. So the script simulates 3, 2 and 1 ns per packet. If the link
+64 B read or write is 72 B on the wire (frame_size 8). Real links fall between
+whole ns (see REAL), so the script simulates 3, 2 and 1 ns per packet. If the link
 is the limit, time grows in proportion to ns per packet; the 1 ns run gives the
 floor set by DRAM. The estimate is the larger of the two:
 
@@ -22,7 +21,18 @@ floor set by DRAM. The estimate is the larger of the two:
   width 512 bit -> 2 ns, 32.0 GB/s
   width 576 bit -> 1 ns, 64.0 GB/s
 
-"CXL 3.0 x8" here means its link speed only: no 256 B flits, no peer-to-peer.
+The real links use the data rates published for a Type-3 device, which include flit,
+CRC/FEC and header slots: Das Sharma et al., "An Introduction to the Compute Express
+Link Interconnect" (arXiv 2306.11227), Table 4, 100% reads: 54.0 GB/s for 3.0 x8 with
+256 B flits and 53.5 / 2 for 2.0 x8 with 68 B flits. The table has no 100% write row;
+the write rates follow its method (15/16 or 0.939 link efficiency, 4 data slots in 5).
+Earlier versions of this script used 64 of 72 B (56.9 and 28.4 GB/s, 5-6% too fast).
+Not modelled: peer-to-peer, back-invalidation, and the GPU's own PCIe link.
+Real 2.0 x8 (PCIe 5.0) devices measure 22-24 GB/s (arXiv 2409.14317, Table 1).
+
+--extra-latency and --queue test whether the result depends on the assumed latency.
+The model's unloaded latency is 133 ns; real devices measure 214-394 ns in the same
+table. A queue of Q requests cannot move more than Q x 64 B per round trip.
 
 --mapping picks how addresses spread over the DRAM: mop4clxor puts neighbouring
 lines in different bank groups, robaracoch (Baseline-1's) fills one bank first.
@@ -64,7 +74,11 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 WIDTHS = {256: 3, 512: 2, 576: 1}          # bus width in bits -> ns per 72 B packet
-REAL = (("CXL 2.0 x8", 2.25), ("CXL 3.0 x8", 1.125))
+# ns per 64 B of data, for reads and for writes (sources above)
+REAL = (("CXL 2.0 x8", {"R": 64 / 26.75, "W": 64 / (32 * 0.939 * 4 / 5)}),
+        ("CXL 3.0 x8", {"R": 64 / 54.0, "W": 64 / (64 * 15 / 16 * 4 / 5)}))
+FRAMING_NS = 20                            # Baseline-1's framing time, charged once in each direction
+QUEUE = 512                                # Baseline-1's outstanding requests
 WRITE_SAMPLE = 100000                      # writes simulated per trace with --split-rw
 HERE = os.path.dirname(os.path.abspath(__file__))
 DRAMS = {  # name -> (Ramulator config, device capacity in GiB); relative to the Xerxes checkout
@@ -229,11 +243,13 @@ def prepare(path, out, limit, split):
     return parts
 
 
-def run(x, binary, out, mem, part, width):
+def run(x, binary, out, mem, part, width, queue, extra):
     name, trace, lines = part["name"], part["path"], part["lines"]
-    tag = os.path.join(out, f"{name}-{mem[0]}-w{width}")
+    tag = os.path.join(out, f"{name}-{mem[0]}-w{width}"
+                       + (f"-q{queue}-lat{extra}" if (queue, extra) != (QUEUE, 0) else ""))
     generate(x, tag + ".toml", trace, mem,
-             ["--mode", "sat", "--bus-width", str(width), "--log", "/dev/null"])
+             ["--mode", "sat", "--bus-width", str(width), "--log", "/dev/null", "--q-capacity", str(queue),
+              "--framing-time", str(FRAMING_NS + extra // 2)])
     t0 = time.time()
     with open(tag + ".err", "w") as e:
         rc = subprocess.run(binary + [tag + ".toml"], cwd=x, stdout=subprocess.DEVNULL,
@@ -275,7 +291,8 @@ def run(x, binary, out, mem, part, width):
     elif part["kind"] == "RW" and left > 0.001 * lines:
         problems.append(f"{left:.0f} writes had not reached DRAM; use --split-rw")
     ms *= part["total"] / lines
-    return dict(trace=name, memory=mem[0], width=width, ns_per_pkt=WIDTHS.get(width, ""), lines=lines,
+    return dict(trace=name, memory=mem[0], queue=queue, extra_latency_ns=extra, width=width,
+                ns_per_pkt=WIDTHS.get(width, ""), lines=lines,
                 total_lines=part["total"], writes_left=left, clock_ratio=ratio,
                 gbps=bw, ms=ms, avg_lat_ns=num(r"Average latency \(ns\): *([0-9.eE+-]+)", agg),
                 wall_s=wall, problems="; ".join(problems))
@@ -296,12 +313,19 @@ def main():
     ap.add_argument("--dram", choices=sorted(DRAMS), default="ddr5-4800")
     ap.add_argument("--mapping", choices=["own", "both"] + sorted(MAPPERS), default="own",
                     help="address mapping; own = the one in the DRAM's config (default)")
+    ap.add_argument("--widths", default=",".join(str(w) for w in WIDTHS),
+                    help="bus widths to simulate; 256,576 is enough for the CXL estimates")
+    ap.add_argument("--queue", default=str(QUEUE), help="outstanding requests, comma list")
+    ap.add_argument("--extra-latency", default="0", help="ns added to every round trip, comma list of even numbers")
     ap.add_argument("--baseline", action="store_true",
                     help="also record this DRAM's unloaded and saturated latency")
     ap.add_argument("--baseline-trace", default="traces/BTree-mini.trace",
                     help="trace for --baseline, relative to --xerxes")
     ap.add_argument("--skip-golden", action="store_true")
     args = ap.parse_args()
+    widths, queues, extras = ([int(v) for v in t.split(",")] for t in (args.widths, args.queue, args.extra_latency))
+    if not {256, 576} <= set(widths) <= set(WIDTHS) or min(queues) < 1 or any(e < 0 or e % 2 for e in extras):
+        ap.error("--widths needs 256 and 576; --queue at least 1; --extra-latency even numbers")
 
     x = os.path.abspath(os.path.expanduser(args.xerxes))
     out = os.path.abspath(args.out)
@@ -325,13 +349,15 @@ def main():
 
     todo = [p for t in traces for p in prepare(t, out, args.lines, args.split_rw)]
     with ThreadPoolExecutor(args.jobs) as pool:
-        futs = [pool.submit(run, x, binary, out, mem, p, w)
-                for p in todo for mem in mems for w in WIDTHS]
+        futs = [pool.submit(run, x, binary, out, mem, p, w, q, e)
+                for p in todo for mem in mems for q in queues for e in extras for w in widths]
         res = []
         for f in futs:
             r = f.result()
             res.append(r)
-            print(f"{r['trace']} {r['memory']} width {r['width']}: {r['gbps']:.2f} GB/s, {r['ms']:.2f} ms, "
+            vary = (f" queue {r['queue']} +{r['extra_latency_ns']} ns" if (len(queues), len(extras)) != (1, 1)
+                    or (queues, extras) != ([QUEUE], [0]) else "")
+            print(f"{r['trace']} {r['memory']}{vary} width {r['width']}: {r['gbps']:.2f} GB/s, {r['ms']:.2f} ms, "
                   f"wall {r['wall_s']:.0f} s, {r['problems'] or 'OK'}", flush=True)
 
     res_csv = os.path.join(out, "results.csv")
@@ -341,21 +367,25 @@ def main():
         w.writerows(res)
 
     print(f"\nTime per batch (ms), {args.dram}. CXL columns: estimate and what limits it")
-    print(f"{'trace':26}{'mapping':>11}{'R MB':>8}{'W MB':>8}{'3 ns':>8}{'2 ns':>8}{'1 ns':>8}"
-          + "".join(f"{n:>18}" for n, _ in REAL))
-    for p, (mem, _, _) in itertools.product(todo, mems):
+    print(f"{'trace':26}{'mapping':>11}{'queue':>6}{'+ns':>5}{'R MB':>8}{'W MB':>8}"
+          + "".join(f"{WIDTHS[w]:>5} ns" for w in widths) + "".join(f"{n:>18}" for n, _ in REAL))
+    for p, (mem, _, _), q, e in itertools.product(todo, mems, queues, extras):
         n, k, rd = p["name"], p["total"], p["reads"]
-        t = {r["ns_per_pkt"]: r["ms"] for r in res if (r["trace"], r["memory"]) == (n, mem)}
+        t = {r["ns_per_pkt"]: r["ms"] for r in res
+             if (r["trace"], r["memory"], r["queue"], r["extra_latency_ns"]) == (n, mem, q, e)}
         cells = ""
-        for _, ns in REAL:
-            link, floor = t[3] * ns / 3, t[1]
-            cells += f"{max(link, floor):>11.2f} " + f"{'link' if link >= floor else 'DRAM':<6}"
-        print(f"{n:26}{mem[len(args.dram) + 1:]:>11}{rd * 64 / 1e6:8.1f}{(k - rd) * 64 / 1e6:8.1f}"
-              f"{t[3]:8.2f}{t[2]:8.2f}{t[1]:8.2f}{cells}")
+        for _, rate in REAL:
+            link, floor = t[3] * rate["W" if p["kind"] == "W" else "R"] / 3, t[1]
+            why = "link" if link >= floor else "DRAM" if (q, e) == (QUEUE, 0) else "floor"
+            cells += f"{max(link, floor):>11.2f} {why:<6}"
+        print(f"{n:26}{mem[len(args.dram) + 1:]:>11}{q:6d}{e:5d}{rd * 64 / 1e6:8.1f}{(k - rd) * 64 / 1e6:8.1f}"
+              + "".join(f"{t[WIDTHS[w]]:8.2f}" for w in widths) + cells)
         ideal = k * 3e-6
         if abs(t[3] / ideal - 1) > 0.02 and rd in (0, k):
             print(f"  note: the 3 ns run is not link-bound ({t[3]:.2f} ms, link alone {ideal:.2f});"
-                  " DRAM limits every speed here")
+                  " something else limits every speed here")
+    if (queues, extras) != ([QUEUE], [0]):
+        print("floor: the 1 ns run, limited by DRAM or by queue x 64 B per round trip")
     for p in todo:
         if p["lines"] < p["total"]:
             print(f"{p['name']}: scaled from the first {p['lines']} of {p['total']} lines")

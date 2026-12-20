@@ -32,7 +32,7 @@ import argparse
 import csv
 import sys
 
-LINKS = (("CXL 2.0 x8", 2.25), ("CXL 3.0 x8", 1.125))      # ns per 64 B line on the wire
+from run_xerxes_b import REAL as LINKS          # link rates and their source: run_xerxes_b.py
 
 
 def read(path):
@@ -75,8 +75,8 @@ def main():
                 sys.exit(f"{a.gpu}: no measurement of {p['work']} with {hits} hits and {L} layers")
             gpu = float(m["attn_ms"])
         for name, ns in LINKS:
-            kv = link_ms(b, base + "-R", mem, ns)
-            qi, oo = link_ms(link, base + "-C-W", mem, ns), link_ms(link, base + "-C-R", mem, ns)
+            kv = link_ms(b, base + "-R", mem, ns["R"])
+            qi, oo = link_ms(link, base + "-C-W", mem, ns["W"]), link_ms(link, base + "-C-R", mem, ns["R"])
             out.append(dict(batch=base, hits=hits, link=name, mapping=p["mapping"], design=p["design"],
                             b_kv_ms=kv, b_gpu_ms=gpu, c_in_ms=qi, c_pnm_ms=pn, c_out_ms=oo,
                             b_serial_ms=kv + gpu, c_serial_ms=qi + pn + oo,
