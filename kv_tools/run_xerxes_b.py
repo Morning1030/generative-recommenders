@@ -27,7 +27,7 @@ floor set by DRAM. The estimate is the larger of the two:
 --mapping picks how addresses spread over the DRAM: mop4clxor puts neighbouring
 lines in different bank groups, robaracoch (Baseline-1's) fills one bank first.
 On DDR5 one bank group alone gives 51.2 GB/s for reads and 25.6 GB/s for writes;
-the controller's request window overlaps the next rank, so expect somewhat more.
+the controller also starts on the next rank early, so runs reached 55 and 45 GB/s.
 That is below a CXL 3.0 x8 link, so the choice can decide what the limit is. Report
 both ("--mapping both") rather than only the faster one.
 
@@ -38,10 +38,10 @@ the patch, and checks in every run that both clocks agree. Only the golden check
 uses the old clock, because that is how Baseline-1 was frozen.
 
 --split-rw times a batch's reads and writes separately. Reads hold up the
-inference; writes can go out in the background. It also matters for accuracy:
-the device acknowledges a write on arrival, before DRAM has taken it, so a
-mixed run does not show when DRAM is too slow for the writes. In a split run
-the writes DRAM has not accepted by the end are charged at the rate it did.
+inference; writes can go out in the background. The device acknowledges a write
+on arrival, before DRAM has taken it, but every run ends with one read that waits
+for the queued writes, so the time of a W run includes writing them to DRAM. Any
+write still not accepted after that is charged at the rate DRAM achieved.
 Only the first WRITE_SAMPLE writes are simulated and scaled up, because the
 device's backlog of waiting writes gets very slow to simulate when it is long.
 

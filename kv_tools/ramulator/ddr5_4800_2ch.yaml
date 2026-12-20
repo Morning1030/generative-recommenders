@@ -14,9 +14,9 @@
 #
 # Address mapping: MOP4CLXOR, which spreads neighbouring lines over bank groups.
 # The GDDR6 baseline used RoBaRaCoCh; on DDR5 that keeps a sequential stream in
-# one bank group for 128 lines per sub-channel. tCCD_L limits one bank group to
-# 51.2 GB/s for reads and 25.6 GB/s for writes; the controller reaches a bit more
-# by starting on the next rank early. run_xerxes_b.py --mapping both runs both.
+# one bank group for 64 lines per sub-channel. tCCD_L limits one bank group to
+# 51.2 GB/s for reads and 25.6 GB/s for writes; the controller starts on the next
+# rank early, and runs reached 55 and 45 GB/s. run_xerxes_b.py --mapping both.
 Frontend:
   impl: GEM5
   clock_ratio: 1
