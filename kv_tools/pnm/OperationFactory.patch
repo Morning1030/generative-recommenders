@@ -1,0 +1,19 @@
+--- a/src/operations/OperationFactory.cc
++++ b/src/operations/OperationFactory.cc
+@@ -10,6 +10,7 @@
+ #include "GlobalAvgPool.h"
+ #include "Operation.h"
+ #include "Attention.h"
++#include "HSTUAttention.h"
+ #include "Dummy.h"
+ #include "EmbedLayerNorm.h"
+ #include "SkipLayerNorm.h"
+@@ -55,6 +56,8 @@
+     return std::make_unique<BiasGelu>(_config, model, node_proto, target_core);
+   } else if (node_proto.op_type() == "ReorderOutput") {
+     return std::make_unique<Dummy>(_config, model, node_proto, target_core);
++  } else if (node_proto.op_type() == "HSTUAttention") {
++    return std::make_unique<HSTUAttention>(_config, model, node_proto, target_core);
+   }
+   spdlog::warn("Node Proto optype \"{}\" returned dummy operator!",
+                node_proto.op_type().c_str());

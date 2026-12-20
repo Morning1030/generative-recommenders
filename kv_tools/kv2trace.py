@@ -27,6 +27,9 @@ would sit on a CXL device. This script is where placement is decided:
     Several values (8,16,24) give one table and, with --split, one set of files
     each, named batchNNNN-capG.trace. The address map does not reuse evicted
     space, so write traces with --split --compact.
+  * --config-c also writes what config C needs, where a PNM next to the K/V computes
+    the attention of every hit user (see config_c()): a link trace with q going in and
+    the result coming out, and a work list for kv_tools/pnm/run_pnm_c.py.
 
 Events become lines in log order, which is the order the copies were issued:
 
@@ -61,10 +64,13 @@ Examples:
   python kv2trace.py kv_trace_b_pf0.csv --batches 50,100,150 --split traces_b_pf0/ --compact
   # hit rate and traffic if the CXL device held only 8, 16 or 24 GiB of K/V
   python kv2trace.py kv_trace_b_pf0.csv --capacity 8,16,24
+  # the same batch for config B and config C
+  python kv2trace.py kv_trace_b_pf0.csv --capacity 8,16,24 --batches 141 --compact --split traces --config-c
 """
 
 import argparse
 import csv
+import json
 import os
 import re
 import sys
@@ -277,6 +283,61 @@ def same_events(a, b):
     return diff, sum(len(v) for v in x.values())
 
 
+def config_c(args, rows, shape, order, sel, tag):
+    """Config C's link trace (batchNNNN-C.trace) and PNM work list (batchNNNN-C.json) per batch.
+
+    Per layer, a hit user sends q for the rows the cache does not cover (new history rows
+    and all candidates) plus K and V of the new history rows, and gets one output row back
+    for each q row. The K/V read of config B never crosses the link. Writes of a layer come
+    first, then its reads. Users that miss are left out: the GPU computes them, and their
+    K/V is written to CXL in the background, the same as in config B.
+    """
+    L, dk, dv, es = shape
+    if dk != dv or dk % args.heads:
+        sys.exit(f"--config-c needs dk == dv, a multiple of --heads (got {dk}, {dv}, {args.heads})")
+    users, cand = defaultdict(list), {}
+    for r in rows:
+        b = order.get(int(r["batch"]))
+        if r["kind"] == "P" and b in sel:
+            users[b].append((r["uid"], int(r["r0"]), int(r["r1"])))
+        elif r["kind"] == "Q" and b in sel:
+            cand[b, r["uid"]] = int(r["aux"])
+    for b in sorted(sel):
+        lay = Layout(L, dk, dv, es, args.align, args.devices, args.gran, args.dev_cap)
+        name = os.path.join(args.split, f"batch{b:04d}{tag}-C")
+        work, place = [], []
+        for uid, r0, r1 in users[b]:
+            if not r0:
+                continue
+            if (b, uid) not in cand:
+                sys.exit(f"batch {b}: no Q row for user {uid}; --config-c needs the number of candidates")
+            q = r1 - r0 + cand[b, uid]
+            work.append(dict(uid=uid, q_rows=q, kv_rows=r1, cached_rows=r0))
+            place.append((lay.alloc(r1), lay.alloc(q)))   # K/V, then q and outputs of all layers
+        sent = got = 0
+        if work:
+            with open(name + ".trace", "w", newline="\n") as f:
+                def put(op, start, nbytes):
+                    f.write("".join(f"{lay.phys(a):#x} {op} 0\n" for a in blocks(start, nbytes)))
+                    return nbytes
+                for layer in range(L):
+                    for w, (kv, io) in zip(work, place):
+                        n, r0, q = w["kv_rows"], w["cached_rows"], w["q_rows"]
+                        sent += put("W", kv + lay.k_off(n, layer, r0), (n - r0) * dk * es)
+                        sent += put("W", kv + lay.v_off(n, layer, r0), (n - r0) * dv * es)
+                        sent += put("W", io + lay.k_off(q, layer, 0), q * dk * es)
+                    for w, (_, io) in zip(work, place):
+                        got += put("R", io + lay.v_off(w["q_rows"], layer, 0), w["q_rows"] * dv * es)
+            with open(name + ".json", "w", newline="\n") as f:
+                json.dump(dict(batch=b, layers=L, heads=args.heads, dim=dk // args.heads, elem_bytes=es,
+                               users_in_batch=len(users[b]), sent_bytes=sent, received_bytes=got, users=work),
+                          f, indent=1)
+        kept = sum(w["cached_rows"] for w in work) * L * (dk + dv) * es
+        print(f"  batch {b} config C: {len(work)} hits, to CXL {sent / 1e6:.1f} MB, back {got / 1e6:.1f} MB, "
+              f"K/V read inside the device instead of over the link {kept / 1e6:.1f} MB"
+              + (f" -> {name}.trace, .json" if work else ""))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -305,7 +366,12 @@ def main():
                     help="--capacity also counts the spare rows reserved for appends, "
                          "i.e. the space a real device must have")
     ap.add_argument("--headroom", type=float, default=0.25, help="KV_HEADROOM of the run")
+    ap.add_argument("--config-c", action="store_true",
+                    help="with --split: also write config C's link trace and PNM work list")
+    ap.add_argument("--heads", type=int, default=4, help="attention heads, for --config-c")
     args = ap.parse_args()
+    if args.config_c and not args.split:
+        ap.error("--config-c needs --split")
 
     with open(args.log, newline="") as f:
         rows = list(csv.DictReader(f))
@@ -514,6 +580,8 @@ def convert(args, rows, shape, h2d, d2h, tag="", write=True, total=None):
     for b in sorted(files):
         print(f"  batch {b}: {per[b]['lines']} lines, R {per[b]['r_bytes'] / 1e6:.1f} MB, "
               f"W {per[b]['w_bytes'] / 1e6:.1f} MB -> {files[b].name}")
+    if args.config_c and write:
+        config_c(args, rows, shape, order, sel, tag)
     if placed and top > args.devices * args.dev_cap:
         print(f"warning: {top / gib:.2f} GiB of regions exceed {args.devices} x "
               f"{args.dev_cap / gib:.0f} GiB; use --compact or raise --devices/--dev-cap, or Xerxes "
