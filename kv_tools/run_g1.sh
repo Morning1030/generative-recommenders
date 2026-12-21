@@ -10,12 +10,15 @@
 # To continue an interrupted set, start it again with OUT=<its folder>: runs listed in
 # done.txt (exit 0, GPU not shared) are skipped.
 #
+# To run only some settings: SETS="gpu 0 0 0;host 0 25 0" (store prefetch cap pool, ; between).
+#
 # shared=1 means somebody else used the GPU during that run: do not use its speed.
 # pin_slow / pin_ms: pinned allocations over 1 ms, and the time of all of them, in the official run.
 IDLE=${IDLE:-10}    # idle checks in a row before starting
 STEP=${STEP:-60}    # seconds between those checks
 OUT=${OUT:-$HOME/g1_$(date +%m%d_%H%M)}
 POOL=${POOL:-28}    # GiB of pre-allocated host memory; the 2,092 requests need 25
+SETS=${SETS:-"gpu 0 25 0;gpu 0 0 0;host 0 25 0;host 0 25 $POOL;host 1 25 0;host 1 25 $POOL"}
 
 OTHER_MB=${OTHER_MB:-0}   # ignore other people's processes up to this total while they compute nothing
 LIMIT=${LIMIT:-1200}      # seconds before a run is stopped (one run takes about 5 minutes)
@@ -94,11 +97,12 @@ PY
 watched "$OUT/copy_rate.log" python "$OUT/copy_rate.py"
 cat "$OUT/copy_rate.log"
 
+IFS=';' read -ra sets <<< "$SETS"
 for i in 1 2 3; do
-  for s in "gpu 0 25 0" "gpu 0 0 0" "host 0 25 0" "host 0 25 $POOL" "host 1 25 0" "host 1 25 $POOL"; do
+  for s in "${sets[@]}"; do
     read -r st pf cap pool <<< "$s"
     log="$OUT/${st}_pf${pf}_cap${cap}_pool${pool}_$i.log"
-    [ "$cap" = 0 ] && log="$OUT/recompute_$i.log"   # cap0 logs are older: they still copied K/V once per batch
+    [ "$cap" = 0 ] && log="$OUT/recompute_$i.log"   # valid after the fix of 12-22; older ones still copied K/V
     grep -qsx "$(basename "$log")" "$OUT/done.txt" && continue
     busy && wait_idle
     watched "$log" env KV_STORE="$st" KV_PREFETCH="$pf" KV_MAX_GB="$cap" KV_PREALLOC_GB="$pool" \

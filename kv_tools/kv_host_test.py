@@ -16,6 +16,7 @@ import random
 import sys
 import threading
 import time
+import types
 from collections import deque, OrderedDict
 from typing import List, Optional, Tuple
 
@@ -26,14 +27,16 @@ sys.path.insert(0, os.getcwd())
 L, DK, DV = 5, 8, 8
 DEV = "cuda" if torch.cuda.is_available() else "cpu"
 DT = torch.float32
+if DEV == "cpu":               # a CPU build of torch has no NVTX
+    torch.cuda.nvtx.range_push = torch.cuda.nvtx.range_pop = lambda *a: None
 
 
 def load_classes():
-    """Import KVCache from the repo; fall back to extracting it from stu.py."""
+    """Import KVCache and STUStack.forward; fall back to extracting them from stu.py."""
     try:
         from generative_recommenders.modules import stu
 
-        return stu.KVCache
+        return stu.KVCache, stu.STUStack.forward
     except Exception as exc:  # missing triton/fbgemm on a laptop
         print(f"note: normal import failed ({type(exc).__name__}), extracting classes from stu.py")
         path = os.path.join("generative_recommenders", "modules", "stu.py")
@@ -46,7 +49,9 @@ def load_classes():
             or (isinstance(n, ast.Assign) and any(getattr(t, "id", "") == "_kv_logger" for t in n.targets))
             or (isinstance(n, ast.AnnAssign) and getattr(n.target, "id", "") == "_TRACE")
         ]
-        mod = ast.Module(body=keep, type_ignores=[])
+        stack = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "STUStack")
+        fwd = next(n for n in stack.body if isinstance(n, ast.FunctionDef) and n.name == "forward")
+        mod = ast.Module(body=keep + [fwd], type_ignores=[])
         import atexit
         import logging
 
@@ -54,10 +59,10 @@ def load_classes():
              "time": time, "atexit": atexit, "Optional": Optional, "List": List, "Tuple": Tuple,
              "logging": logging, "__name__": "stu_extract"}
         exec(compile(mod, path, "exec"), g)
-        return g["KVCache"]
+        return g["KVCache"], g["forward"]
 
 
-KVCache = load_classes()
+KVCache, stack_forward = load_classes()
 
 
 def truth(uid, layer, lo, hi, d, which):
@@ -225,6 +230,33 @@ def test_pool():
     print("pool ok:", h.stats())
 
 
+def test_recompute():
+    """KV_MAX_GB=0 must run the layers without any K/V work; other capacities must not change."""
+    for max_gb in (0, 1):
+        seen = []
+
+        def layer(x, kv_caching_lengths, kv_out, **_):
+            seen.append((kv_caching_lengths, kv_out))
+            if kv_out is not None:
+                kv_out.append((torch.zeros(13, DK, device=DEV), torch.zeros(13, DV, device=DEV)))
+            return x + 1
+
+        kv = make_cache("gpu", max_gb=max_gb)
+        stack = types.SimpleNamespace(kv_cache=kv, _stu_layers=[layer] * L)
+        lengths = torch.tensor([10])
+        x = stack_forward(stack, x=torch.zeros(1), x_lengths=None, x_offsets=None, max_seq_len=13,
+                          num_targets=None, max_kv_caching_len=10, kv_caching_lengths=lengths,
+                          user_ids=[7], uih_lens=[10], full_lens=[13])
+        kv.finish()
+        assert x.item() == L and len(seen) == L
+        if max_gb == 0:
+            assert all(a is None and b is None for a, b in seen), "recompute still does K/V work"
+            assert kv.length(7) == 0
+        else:
+            assert all(a is lengths and b is not None for a, b in seen) and kv.length(7) == 10
+    print("recompute ok")
+
+
 def test_threads(store, prefetch=False, n_threads=4, n_batches=60, seed=0, slots=0, max_rows=None):
     kv = make_cache(store, headroom=0.1, prefetch=prefetch, slots=slots,
                     max_gb=max_rows * ROW / 2**30 if max_rows else None)
@@ -263,6 +295,7 @@ if __name__ == "__main__":
     test_threads("host")
     test_merge()
     test_pool()
+    test_recompute()
     for seed in range(3):            # few users fit, so memory is recycled under load
         kv = test_threads("host", seed=100 * seed, slots=128, max_rows=400)
         assert kv.evictions > 0 and kv._pool.misses == 0 and kv._pool.taken > 3 * 128, kv.stats()

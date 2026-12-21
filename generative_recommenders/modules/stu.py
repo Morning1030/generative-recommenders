@@ -1004,9 +1004,12 @@ class STUStack(STU):
     ) -> torch.Tensor:
         # print(f'IN STUStack FORWARD')
         # breakpoint()
-        # Capacity 0 is the recompute baseline: do not even build the K/V copies.
-        use_cache = (user_ids is not None and kv_caching_lengths is not None
-                     and self.kv_cache.max_bytes > 0)
+        if self.kv_cache.max_bytes <= 0:
+            # Capacity 0 is the recompute baseline. Without lengths the layers take the
+            # original MLPerf path; with them, each layer would still split its K/V into
+            # copies that nobody reads (update_kv_cache).
+            kv_caching_lengths = None
+        use_cache = user_ids is not None and kv_caching_lengths is not None
         kv_out = [] if use_cache else None
         for layer in self._stu_layers:
             x = layer(
