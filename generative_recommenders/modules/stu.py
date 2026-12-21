@@ -202,7 +202,8 @@ class KVCache():
     KV_PREFETCH=1 (host only) copies all layers on a side stream up front so the
     copies overlap with compute; otherwise each layer's copy is issued on the
     current stream right before that layer (no overlap, upper bound).
-    KV_MAX_GB overrides the capacity; KV_HEADROOM is the spare fraction of rows
+    KV_MAX_GB overrides the capacity (0 = never store, plain recompute).
+    KV_HEADROOM is the spare fraction of rows
     reserved per host entry so appends rarely reallocate.
     KV_PREALLOC_GB (host only, default 0 = off) allocates that much pinned memory once,
     at the first write during warmup, and places all entries in it.
@@ -298,6 +299,10 @@ class KVCache():
             return
         for u, nc in zip(self._tr_uids(len(num_candidates)), num_candidates):
             self._tr("Q", u, aux=nc)
+
+    @property
+    def max_bytes(self):
+        return self._max_bytes
 
     @staticmethod
     def _len(e):
@@ -999,7 +1004,9 @@ class STUStack(STU):
     ) -> torch.Tensor:
         # print(f'IN STUStack FORWARD')
         # breakpoint()
-        use_cache = user_ids is not None and kv_caching_lengths is not None
+        # Capacity 0 is the recompute baseline: do not even build the K/V copies.
+        use_cache = (user_ids is not None and kv_caching_lengths is not None
+                     and self.kv_cache.max_bytes > 0)
         kv_out = [] if use_cache else None
         for layer in self._stu_layers:
             x = layer(

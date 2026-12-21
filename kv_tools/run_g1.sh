@@ -98,6 +98,7 @@ for i in 1 2 3; do
   for s in "gpu 0 25 0" "gpu 0 0 0" "host 0 25 0" "host 0 25 $POOL" "host 1 25 0" "host 1 25 $POOL"; do
     read -r st pf cap pool <<< "$s"
     log="$OUT/${st}_pf${pf}_cap${cap}_pool${pool}_$i.log"
+    [ "$cap" = 0 ] && log="$OUT/recompute_$i.log"   # cap0 logs are older: they still copied K/V once per batch
     grep -qsx "$(basename "$log")" "$OUT/done.txt" && continue
     busy && wait_idle
     watched "$log" env KV_STORE="$st" KV_PREFETCH="$pf" KV_MAX_GB="$cap" KV_PREALLOC_GB="$pool" \
