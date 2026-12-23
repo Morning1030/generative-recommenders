@@ -186,14 +186,19 @@ class KVCache():
             # self._evict_gpu()
                 
     def plan(self, user_ids, uih_lens):
+        self._tls.stalls = []
+        # self._tls.meters = []
         self._tls.plan_stream = torch.cuda.current_stream()
-        self._tls.wait_ev = None
-        ents, cached, pend = [], [], []
+        self._tls.layer_evs = None
+        ents, cached, pend, hit_evs = [], [], [], []
         with self._lock:
             self._reap()
             for idx, (u, n) in enumerate(zip(user_ids, uih_lens)):
                 e = self._gpu.get(u)
                 if e is not None:
+                    r = self._ready.get(u)
+                    if r is not None and not r.query():
+                        hit_evs.append(r)
                     self._gpu.move_to_end(u)
                     ents.append(e); cached.append(min(e[0].shape[1], n))
                 elif u in self._cpu:
@@ -203,34 +208,57 @@ class KVCache():
                     cached.append(min(kc.shape[1], n))
                 else:
                     ents.append(None); cached.append(0)
+            self._tls.hit_evs = hit_evs
             self.hit += sum(1 for c in cached if c)
             self.cpu_hit += len(pend)
             self.tot += len(cached)
-        self._tls.pending, self._tls.ents = pend, ents   # ents 要和回傳的是同一個 list 物件
+        self._tls.promote_jobs, self._tls.ents = pend, ents   # ents 要和回傳的是同一個 list 物件
         return cached, ents
     
     def launch_promotes(self):
-        pend, ents = self._tls.pending, self._tls.ents
-        self._tls.pending = []
+        pend, ents = self._tls.promote_jobs, self._tls.ents
+        self._tls.promote_jobs = []
         if not pend:
             return
         cur = torch.cuda.current_stream()
         with self._lock:
-            self._h2d.wait_stream(cur)
+            # the entries that are already allocated and wait to be send
+            tosend = []
             for idx, u, kc, vc, ev in pend:
                 k = torch.empty(kc.shape, dtype=kc.dtype, device="cuda")
                 v = torch.empty(vc.shape, dtype=vc.dtype, device="cuda")
                 self._h2d.wait_event(ev)
-                with torch.cuda.stream(self._h2d):
-                    k.copy_(kc, non_blocking=True); v.copy_(vc, non_blocking=True)
-                    ev2 = torch.cuda.Event(); ev2.record(self._h2d)
+                tosend.append((idx, u, kc, vc, k, v))
+            
+            self._h2d.wait_stream(cur)
+    
+            n_layers = tosend[0][2].shape[0]
+            layer_evs = []
+            # meters = []
+            with torch.cuda.stream(self._h2d):
+                for l in range(n_layers):
+                    # t0 = torch.cuda.Event(enable_timing=True)
+                    # t0.record(self._h2d)
+                    torch.cuda.nvtx.range_push(f"promote.issue L{l}")
+                    for _, _, kc, vc, k, v in tosend:
+                        k[l].copy_(kc[l], non_blocking=True) 
+                        v[l].copy_(vc[l], non_blocking=True)
+                    torch.cuda.nvtx.range_pop()
+                    ev_l = torch.cuda.Event()
+                    ev_l.record(self._h2d)
+                    layer_evs.append(ev_l)  # event of transferring each layer
+                    # meters.append((ev_l))
+            # self._tls.meters = meters
+            last = layer_evs[-1]
+            self._tls.layer_evs = layer_evs
+                
+            for idx, u, kc, vc, k, v in tosend:
                 k.record_stream(self._h2d); v.record_stream(self._h2d)
-                self._returning.append((ev2, kc, vc))
-                self._tls.wait_ev = ev2
-                self._ready[u] = ev2
+                self._returning.append((last, kc, vc))
+                self._ready[u] = last                       # demote 要等整份搬完
                 self.promotions += 1
                 ents[idx] = (k, v)
-                old = self._gpu.get(u)                   # 期間可能被別的 worker update 過
+                old = self._gpu.get(u)
                 if old is None or old[0].shape[1] < k.shape[1]:
                     if old is not None:
                         self._bytes -= self._nbytes(old)
@@ -239,11 +267,18 @@ class KVCache():
                     self._bytes += self._nbytes((k, v))
     
     def gather(self, i, ents, cached_lens, like, dk, dv):   # 取代 load()，不碰 layer
-        assert torch.cuda.current_stream() == self._tls.plan_stream
-        ev = getattr(self._tls, "wait_ev", None)
-        if ev is not None:
-            torch.cuda.current_stream().wait_event(ev)
-            self._tls.wait_ev = None
+        cur = torch.cuda.current_stream()
+        assert cur == self._tls.plan_stream
+        # a = torch.cuda.Event(enable_timing=True)
+        # a.record(cur)
+        for r in getattr(self._tls, "hit_evs", ()):
+            cur.wait_event(r)
+        evs = getattr(self._tls, "layer_evs", None)
+        if evs is not None:
+            cur.wait_event(evs[i])
+            # b = torch.cuda.Event(enable_timing=True)
+            # b.record(cur)
+            # self._tls.stalls.append((i, a, b))
         k = [e[0][i, :c] for e, c in zip(ents, cached_lens) if c]
         v = [e[1][i, :c] for e, c in zip(ents, cached_lens) if c]
         return (torch.cat(k) if k else like.new_empty((0, dk)),
@@ -270,6 +305,9 @@ class KVCache():
         for uid, k, v in getattr(self._tls, "pending", []):
             self.update(uid, k, v)
         self._tls.pending, self._tls.held = [], []
+        # for l, (t0, ev) in enumerate(getattr(self._tls, "meters", [])):
+        #     stall = next((a.elapsed_time(b) for i, a, b in self._tls.stalls if i == l), float("nan"))
+        #     print(f"L{l} copy={t0.elapsed_time(ev):.2f}ms stall={stall:.2f}ms", flush=True)
     
     def stats(self):
         with self._lock:
@@ -734,6 +772,10 @@ class STUStack(STU):
          6016: 206, 6144: 299, 6272: 363, 6400: 439, 6528: 532, 6656: 480, 6784: 533, 6912: 496,
          7040: 404, 7168: 366, 7296: 321, 7424: 227, 7552: 158, 7680: 105, 7808: 70, 7936: 33, 
          8064: 17, 8192: 15, 8320: 4, 8448: 2, 8576: 1}
+        # LEN_HIST = {4864: 2, 4992: 5, 5120: 7, 5248: 5, 5376: 9, 5504: 17, 5632: 35, 5760: 68, 5888: 135, 
+        #     6016: 173, 6144: 272, 6272: 316, 6400: 381, 6528: 461, 6656: 419, 6784: 453, 6912: 429, 
+        #     7040: 350, 7168: 321, 7296: 281, 7424: 194, 7552: 132, 7680: 84, 7808: 57, 7936: 29, 
+        #     8064: 15, 8192: 11, 8320: 2, 8448: 2}
         esz = 2
         hist_bytes = sum(c * 2 * 5 * L * 512 * esz for L, c in LEN_HIST.items())
         print("hist_bytes:", hist_bytes)
@@ -792,27 +834,34 @@ class STUStack(STU):
         # breakpoint()
         kv_out = []
         for i, layer in enumerate(self._stu_layers):
-            k_cache, v_cache = self.kv_cache.gather(
-                i,
-                kv_entries,
-                cached_lens,
-                delta_x,
-                layer._num_heads * layer._attention_dim,
-                layer._num_heads * layer._hidden_dim
-            )
-            
-            delta_x = layer.cached_forward(  # pyre-ignore [29]
-                delta_x=delta_x,
-                num_targets=num_targets,
-                max_kv_caching_len=max_kv_caching_len,
-                max_delta_len=max_delta_len,
-                kv_caching_lengths=kv_caching_lengths,
-                delta_offsets=delta_offsets,
-                k_cache=k_cache,
-                v_cache=v_cache,
-                kv_caching_offsets=cache_offsets,
-                kv_out=kv_out
-            )
+            torch.cuda.nvtx.range_push(f"Gather.L{i}")
+            try:
+                k_cache, v_cache = self.kv_cache.gather(
+                    i,
+                    kv_entries,
+                    cached_lens,
+                    delta_x,
+                    layer._num_heads * layer._attention_dim,
+                    layer._num_heads * layer._hidden_dim
+                )
+            finally:
+                torch.cuda.nvtx.range_pop()
+            torch.cuda.nvtx.range_push(f"Compute.L{i}")
+            try:
+                delta_x = layer.cached_forward(  # pyre-ignore [29]
+                    delta_x=delta_x,
+                    num_targets=num_targets,
+                    max_kv_caching_len=max_kv_caching_len,
+                    max_delta_len=max_delta_len,
+                    kv_caching_lengths=kv_caching_lengths,
+                    delta_offsets=delta_offsets,
+                    k_cache=k_cache,
+                    v_cache=v_cache,
+                    kv_caching_offsets=cache_offsets,
+                    kv_out=kv_out
+                )
+            finally:
+                torch.cuda.nvtx.range_pop()
                 
         self.kv_cache.stash(self.kv_cache.prepare(kv_out, user_ids, uih_lens, full_lens), kv_entries)
         return delta_x

@@ -19,6 +19,7 @@ import itertools
 import logging
 from typing import Any, Dict, Optional, Tuple, List
 import os
+import nvtx
 
 
 import torch
@@ -119,48 +120,58 @@ class HSTUTransducer(HammerModule):
         Dict[str, torch.Tensor],
     ]:
         seq_payloads = default_seq_payload(seq_payloads)
-
-        with record_function("hstu_input_preprocessor"):
-            (
-                output_max_seq_len,
-                output_total_uih_len,
-                output_total_targets,
-                output_seq_lengths,
-                output_seq_offsets,
-                output_seq_timestamps,
-                output_seq_embeddings,
-                output_num_targets,
-                output_seq_payloads,
-            ) = self._input_preprocessor(
-                max_uih_len=max_uih_len,
-                max_targets=max_targets,
-                total_uih_len=total_uih_len,
-                total_targets=total_targets,
-                seq_lengths=seq_lengths,
-                seq_timestamps=seq_timestamps,
-                seq_embeddings=seq_embeddings,
-                num_targets=num_targets,
-                seq_payloads=seq_payloads,
-            )
-
-        with record_function("hstu_positional_encoder"):
-            if self._positional_encoder is not None:
-                output_seq_embeddings = self._positional_encoder(
-                    max_seq_len=output_max_seq_len,
-                    seq_lengths=output_seq_lengths,
-                    seq_offsets=output_seq_offsets,
-                    seq_timestamps=output_seq_timestamps,
-                    seq_embeddings=output_seq_embeddings,
-                    num_targets=(
-                        None if self._listwise_training else output_num_targets
-                    ),
+        torch.cuda.nvtx.range_push("preprocess")
+        try:
+            with record_function("hstu_input_preprocessor"):
+                (
+                    output_max_seq_len,
+                    output_total_uih_len,
+                    output_total_targets,
+                    output_seq_lengths,
+                    output_seq_offsets,
+                    output_seq_timestamps,
+                    output_seq_embeddings,
+                    output_num_targets,
+                    output_seq_payloads,
+                ) = self._input_preprocessor(
+                    max_uih_len=max_uih_len,
+                    max_targets=max_targets,
+                    total_uih_len=total_uih_len,
+                    total_targets=total_targets,
+                    seq_lengths=seq_lengths,
+                    seq_timestamps=seq_timestamps,
+                    seq_embeddings=seq_embeddings,
+                    num_targets=num_targets,
+                    seq_payloads=seq_payloads,
                 )
-
-        output_seq_embeddings = torch.nn.functional.dropout(
-            output_seq_embeddings,
-            p=self._input_dropout_ratio,
-            training=self.training,
-        )
+        finally:
+            torch.cuda.nvtx.range_pop()
+        torch.cuda.nvtx.range_push("positional encoding")
+        try:
+            with record_function("hstu_positional_encoder"):
+                if self._positional_encoder is not None:
+                    output_seq_embeddings = self._positional_encoder(
+                        max_seq_len=output_max_seq_len,
+                        seq_lengths=output_seq_lengths,
+                        seq_offsets=output_seq_offsets,
+                        seq_timestamps=output_seq_timestamps,
+                        seq_embeddings=output_seq_embeddings,
+                        num_targets=(
+                            None if self._listwise_training else output_num_targets
+                        ),
+                    )
+        finally:
+            torch.cuda.nvtx.range_pop()
+        torch.cuda.nvtx.range_push("drop out")
+        try:
+            output_seq_embeddings = torch.nn.functional.dropout(
+                output_seq_embeddings,
+                p=self._input_dropout_ratio,
+                training=self.training,
+            )
+        finally:
+            torch.cuda.nvtx.range_pop()
+            
 
         return (
             output_max_seq_len,

@@ -229,13 +229,18 @@ class ContextualPreprocessor(InputPreprocessor):
         # print(f'before preprocess seq_embeddings:{seq_embeddings.shape}')
         output_seq_embeddings = self._content_embedding_mlp(seq_embeddings)
         if len(self._additional_embedding_features) > 0:
-            additional_embeddings = torch.cat(
-                [
-                    seq_payloads[feature]
-                    for feature in self._additional_embedding_features
-                ],
-                dim=1,
-            )
+            if len(self._additional_embedding_features) == 1:
+                additional_embeddings = seq_payloads[
+                    self._additional_embedding_features[0]
+                ]
+            else:
+                additional_embeddings = torch.cat(
+                    [
+                        seq_payloads[feature]
+                        for feature in self._additional_embedding_features
+                    ],
+                    dim=1,
+                )
             output_seq_embeddings = (
                 output_seq_embeddings
                 + self._additional_embedding_mlp(additional_embeddings)

@@ -5,7 +5,7 @@ MALLOC_ARENA_MAX=1 \
 NSYS_NVTX_PROFILER_REGISTER_ONLY=0 \
 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
 nsys profile \
-  -o profile/result_261211/dataset_percentage_0.015/dlrmv3_nsys_kv_cache_offload \
+  -o profile/result_261211/dataset_percentage_0.015/dlrmv3_nsys_kv_cache_prefetch \
   --force-overwrite=true \
   -t cuda,nvtx,osrt,cublas,cudnn \
   --cuda-memory-usage=true \
@@ -16,7 +16,7 @@ nsys profile \
   taskset -c 0-15 \
   python generative_recommenders/dlrm_v3/inference/main.py \
     --dataset sampled-streaming-100b
-
+    
 # WORLD_SIZE=1 \
 # MALLOC_MMAP_MAX_=0 \
 # MALLOC_TRIM_THRESHOLD_=4294967296 \

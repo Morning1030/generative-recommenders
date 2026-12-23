@@ -18,6 +18,7 @@
 
 
 import logging
+import nvtx
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
@@ -385,7 +386,12 @@ class DlrmHSTU(HammerModule):
             ].unsqueeze(-1),
             kernel=self.hammer_kernel(),
         ).squeeze(-1)
-        total_targets = int(num_candidates.sum().item())
+        # total_targets = int(num_candidates.sum().item())
+        total_targets = (
+            sum(num_candidates_cpu)
+            if num_candidates_cpu is not None
+            else int(num_candidates.sum().item())
+        )
         embedding = seq_embeddings[
             self._hstu_configs.uih_post_id_feature_name
         ].embedding
@@ -569,44 +575,55 @@ class DlrmHSTU(HammerModule):
         Optional[List[int]]
     ]:
         # merge uih and candidates embeddings
-        for (
-            uih_feature_name,
-            candidate_feature_name,
-        ) in self._hstu_configs.merge_uih_candidate_feature_mapping:
-            if uih_feature_name in seq_embeddings:
-                seq_embeddings[uih_feature_name] = SequenceEmbedding(
-                    lengths=uih_seq_lengths + num_candidates,
-                    embedding=concat_2D_jagged(
-                        max_seq_len=max_uih_len + max_num_candidates,
-                        max_len_left=max_uih_len,
-                        offsets_left=torch.ops.fbgemm.asynchronous_complete_cumsum(
-                            uih_seq_lengths
+        torch.cuda.nvtx.range_push("merge uih and c")
+        try:
+            for (
+                uih_feature_name,
+                candidate_feature_name,
+            ) in self._hstu_configs.merge_uih_candidate_feature_mapping:
+                if uih_feature_name in seq_embeddings:
+                    seq_embeddings[uih_feature_name] = SequenceEmbedding(
+                        lengths=uih_seq_lengths + num_candidates,
+                        embedding=concat_2D_jagged(
+                            max_seq_len=max_uih_len + max_num_candidates,
+                            max_len_left=max_uih_len,
+                            offsets_left=torch.ops.fbgemm.asynchronous_complete_cumsum(
+                                uih_seq_lengths
+                            ),
+                            values_left=seq_embeddings[uih_feature_name].embedding,
+                            max_len_right=max_num_candidates,
+                            offsets_right=torch.ops.fbgemm.asynchronous_complete_cumsum(
+                                num_candidates
+                            ),
+                            values_right=seq_embeddings[candidate_feature_name].embedding,
+                            kernel=self.hammer_kernel(),
                         ),
-                        values_left=seq_embeddings[uih_feature_name].embedding,
-                        max_len_right=max_num_candidates,
-                        offsets_right=torch.ops.fbgemm.asynchronous_complete_cumsum(
-                            num_candidates
-                        ),
-                        values_right=seq_embeddings[candidate_feature_name].embedding,
-                        kernel=self.hammer_kernel(),
-                    ),
+                    )
+        finally:
+            torch.cuda.nvtx.range_pop()
+        torch.cuda.nvtx.range_push("item forward")
+        try:
+            with record_function("## item_forward ##"):
+                candidates_item_embeddings = self._item_forward(
+                    seq_embeddings,
                 )
-
-        with record_function("## item_forward ##"):
-            candidates_item_embeddings = self._item_forward(
-                seq_embeddings,
-            )
-        with record_function("## user_forward ##"):
-            candidates_user_embeddings = self._user_forward(
-                max_uih_len=max_uih_len,
-                max_candidates=max_num_candidates,
-                seq_embeddings=seq_embeddings,
-                payload_features=payload_features,
-                num_candidates=num_candidates,
-                user_ids=user_ids,
-                kv_plan=kv_plan,
-                num_candidates_cpu=num_candidates_cpu
-            )
+        finally:
+            torch.cuda.nvtx.range_pop()
+        torch.cuda.nvtx.range_push("user forward")
+        try:
+            with record_function("## user_forward ##"):
+                candidates_user_embeddings = self._user_forward(
+                    max_uih_len=max_uih_len,
+                    max_candidates=max_num_candidates,
+                    seq_embeddings=seq_embeddings,
+                    payload_features=payload_features,
+                    num_candidates=num_candidates,
+                    user_ids=user_ids,
+                    kv_plan=kv_plan,
+                    num_candidates_cpu=num_candidates_cpu
+                )
+        finally:
+            torch.cuda.nvtx.range_pop()
         with record_function("## multitask_module ##"):
             supervision_labels, supervision_weights = (
                 _get_supervision_labels_and_weights(
@@ -654,18 +671,22 @@ class DlrmHSTU(HammerModule):
         Optional[torch.Tensor],
         Optional[torch.Tensor],
     ]:
-        with record_function("## preprocess ##"):
-            (
-                seq_embeddings,
-                payload_features,
-                max_uih_len,
-                uih_seq_lengths,
-                max_num_candidates,
-                num_candidates,
-            ) = self.preprocess(
-                uih_features=uih_features,
-                candidates_features=candidates_features,
-            )
+        torch.cuda.nvtx.range_push("prepare payload")
+        try:
+            with record_function("## preprocess ##"):
+                (
+                    seq_embeddings,
+                    payload_features,
+                    max_uih_len,
+                    uih_seq_lengths,
+                    max_num_candidates,
+                    num_candidates,
+                ) = self.preprocess(
+                    uih_features=uih_features,
+                    candidates_features=candidates_features,
+                )
+        finally:
+            torch.cuda.nvtx.range_pop()
 
         with record_function("## main_forward ##"):
             return self.main_forward(
