@@ -5,9 +5,9 @@ MALLOC_ARENA_MAX=1 \
 NSYS_NVTX_PROFILER_REGISTER_ONLY=0 \
 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
 nsys profile \
-  -o profile/result_261211/dataset_percentage_0.015/dlrmv3_nsys_kv_cache_prefetch \
+  -o profile/result_261211/dataset_percentage_0.007/dlrmv3_nsys_kv_cache_prefetch \
   --force-overwrite=true \
-  -t cuda,nvtx,osrt,cublas,cudnn \
+  -t cuda,nvtx,osrt \
   --cuda-memory-usage=true \
   --capture-range=nvtx \
   --nvtx-capture="DLRMv3::Official Run" \
@@ -16,21 +16,13 @@ nsys profile \
   taskset -c 0-15 \
   python generative_recommenders/dlrm_v3/inference/main.py \
     --dataset sampled-streaming-100b
-    
+
 # WORLD_SIZE=1 \
 # MALLOC_MMAP_MAX_=0 \
 # MALLOC_TRIM_THRESHOLD_=4294967296 \
 # MALLOC_ARENA_MAX=1 \
 # NSYS_NVTX_PROFILER_REGISTER_ONLY=0 \
-# nsys profile \
-#   -o profile/dlrmv3_nsys_N0_kvcache_offload \
-#   --force-overwrite=true \
-#   -t cuda,nvtx,osrt,cublas,cudnn \
-#   --cuda-memory-usage=true \
-#   --capture-range=nvtx \
-#   --nvtx-capture="DLRMv3::Official Run" \
-#   --capture-range-end=stop \
-#   --stats=true \
+# PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
 #   taskset -c 0-15 \
 #   python generative_recommenders/dlrm_v3/inference/main.py \
 #     --dataset sampled-streaming-100b

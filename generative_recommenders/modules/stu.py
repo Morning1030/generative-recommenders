@@ -61,13 +61,21 @@ class KVCache():
         self._returning = []             # (event, kc, vc): H2D 還在跑，結束後 pinned 還給 pool
         self._ready = {}
         self.len_hist = defaultdict(int)
+        self._growth_tokens = 1024
+        
+        self.full_demotions = 0
+        self.delta_demotions = 0
+        self.clean_evictions = 0
 
-    
+        self.d2h_bytes = 0
+        self.full_d2h_bytes = 0
+
     def prewarm_hist(self, layers, dk, dtype, hist, scale=1.0):
         esz = torch.empty((), dtype=dtype).element_size()
         bufs = []
         for Lr, cnt in hist.items():
-            nbytes = layers * Lr * dk * esz
+            capacity = self._get_capacity(Lr)
+            nbytes = layers * capacity * dk * esz
             for _ in range(int(cnt * scale) * 2):           # k 和 v
                 bufs.append(torch.empty(nbytes, dtype=torch.uint8, pin_memory=True))
         del bufs
@@ -78,8 +86,15 @@ class KVCache():
         # bytes of a entry = number of elements * bytes per element * 2
         return e[0].numel() * e[0].element_size() * 2
     
-    def _pin_alloc(self, like):
-        return torch.empty(like.shape, dtype=like.dtype, pin_memory=True)
+    def _get_capacity(self, length):
+        return length + self._growth_tokens
+    
+    def _pin_alloc(self, like, capacity=None):
+        shape = list(like.shape)
+        if capacity is not None:
+            shape[1] = capacity
+
+        return torch.empty(shape, dtype=like.dtype, device="cpu", pin_memory=True)
 
     def _pin_free(self, t):
         pass   # 交給 PyTorch 的 host allocator 回收
@@ -95,20 +110,26 @@ class KVCache():
         if self._draining:
             self._draining = [x for x in self._draining if not x[0].query()]
         if self._returning:
-            keep = []
-            for ev, kc, vc in self._returning:
-                if ev.query():
-                    self._pin_free(kc); self._pin_free(vc)
-                else:
-                    keep.append((ev, kc, vc))
-            self._returning = keep
+            self._returning = [
+                x for x in self._returning
+                if not x[0].query()
+            ]
     
     def length(self, uid):
-        e = self._gpu.get(uid)
-        if e is None:
-            # in cpu
-            e = self._cpu.get(uid)
-        return e[0].shape[1] if e is not None else 0 # the shape[1] of k
+        gpu_entry = self._gpu.get(uid)
+        cpu_entry = self._cpu.get(uid)
+        
+        gpu_len = (
+            gpu_entry[0].shape[1]
+            if gpu_entry is not None
+            else 0
+        )
+        cpu_len = (
+            cpu_entry[3]
+            if cpu_entry is not None
+            else 0
+        )
+        return max(gpu_len, cpu_len)
     
     def clear(self):
         with self._lock:
@@ -118,33 +139,113 @@ class KVCache():
             self._cpu.clear()
             self._draining.clear()
             self._returning.clear()
+            self._ready.clear()
+            self.len_hist.clear()
             self._bytes = 0
+            self.full_demotions = 0
+            self.delta_demotions = 0
+            self.clean_evictions = 0
+            self.d2h_bytes = 0
+            self.full_d2h_bytes = 0
             self.hit = self.tot = self.evictions = 0
             self.cpu_hit = self.demotions = self.promotions = 0
                     
     def _demote(self, uid, k, v):
-        t0 = time.perf_counter()
-        self.len_hist[(k.shape[1] + 127) // 128 * 128] += 1
+        gpu_len = k.shape[1]
+
         self.evictions += 1
+        ev_ready = self._ready.pop(uid, None)
+
         if not self._offload:
             return
-        kc, vc = self._pin_alloc(k), self._pin_alloc(v)     # alloc pin memory space for k and v on cpu
-        t1 = time.perf_counter()
-        
-        ev_ready = self._ready.pop(uid, None)
+
+        self.full_d2h_bytes += self._nbytes((k, v))
+        entry = self._cpu.get(uid)
+
+        # Case 1: First demotion
+        if entry is None:
+
+            capacity = self._get_capacity(gpu_len)
+            self.len_hist[(gpu_len + 127) // 128 * 128] += 1
+            kc = self._pin_alloc(k, capacity)
+            vc = self._pin_alloc(v, capacity)
+
+            cpu_len = 0
+            prev_ev = None
+
+        else:
+            kc, vc, prev_ev, cpu_len = entry
+
+            # Case 2: CPU already has the complete KV
+            if cpu_len >= gpu_len:
+
+                self.clean_evictions += 1
+                return
+
+            # Case 3: Existing CPU buffer is too small
+            if kc.shape[1] < gpu_len:
+
+                capacity = self._get_capacity(gpu_len)
+
+                # Hold the old CPU destination until its D2H is done
+                self._draining.append(
+                    (prev_ev, kc, vc)
+                )
+                self.len_hist[(gpu_len + 127) // 128 * 128] += 1
+                kc = self._pin_alloc(k, capacity)
+                vc = self._pin_alloc(v, capacity)
+
+                cpu_len = 0
+                prev_ev = None
+
+        # Wait for promoted GPU KV if necessary
         if ev_ready is not None:
             self._d2h.wait_event(ev_ready)
+        delta_len = gpu_len - cpu_len
+        
         with torch.cuda.stream(self._d2h):
-            kc.copy_(k, non_blocking=True)
-            vc.copy_(v, non_blocking=True)
-            ev = torch.cuda.Event(); ev.record(self._d2h)
-        t2 = time.perf_counter()
-        if t2 - t0 > 0.05:
-            print(f"[demote slow] total={1e3*(t2-t0):.0f}ms pin={1e3*(t1-t0):.0f}ms "
-                f"copy={1e3*(t2-t1):.0f}ms bytes={self._nbytes((k,v))/2**20:.0f}MB")
-        self._draining.append((ev, k, v))                   # 保住 GPU tensor 直到 D2H 完成
-        self._cpu[uid] = (kc, vc, ev)
+            torch.cuda.nvtx.range_push(
+                "KV Full Writeback" if cpu_len == 0
+                else "KV Delta Writeback"
+            )
+            try:
+                for l in range(k.shape[0]):
+                    kc[l, cpu_len:gpu_len].copy_(
+                        k[l, cpu_len:gpu_len],
+                        non_blocking=True,
+                    )
+                    vc[l, cpu_len:gpu_len].copy_(
+                        v[l, cpu_len:gpu_len],
+                        non_blocking=True,
+                    )
+            finally:
+                torch.cuda.nvtx.range_pop()
+
+            ev = torch.cuda.Event(enable_timing=False)
+            ev.record(self._d2h)
+
+        # Keep GPU source and CPU destination alive
+        self._draining.append((ev, k, v, kc, vc))
+
+        # Publish CPU backing entry with its completion event
+        self._cpu[uid] = (kc, vc, ev, gpu_len,)
+
+        # Statistics
         self.demotions += 1
+
+        if cpu_len == 0:
+            self.full_demotions += 1
+        else:
+            self.delta_demotions += 1
+
+        self.d2h_bytes += (
+            delta_len
+            * k.shape[0]
+            * (
+                k.shape[2] * k.element_size()
+                + v.shape[2] * v.element_size()
+            )
+    )
         
     def evict(self):
         torch.cuda.nvtx.range_push("demote kv")
@@ -167,23 +268,35 @@ class KVCache():
         with self._lock:
             self._reap()
             old = self._gpu.get(uid)
-            if old is not None:
-                if old[0].shape[1] >= k.shape[1]:
-                    return
-                self._bytes -= self._nbytes(old)
-            self._ready.pop(uid, None)
-            c = self._cpu.get(uid)
-            if c is not None:
-                if c[0].shape[1] >= k.shape[1]:
-                        return
-                del self._cpu[uid]
-                c[2].synchronize()       # 確保 D2H 完成才能把 buffer 還給 pool
-                self._pin_free(c[0]); self._pin_free(c[1])
+            cpu_entry = self._cpu.get(uid)
+            new_len = k.shape[1]
 
+            gpu_len = (
+            old[0].shape[1]
+            if old is not None
+            else 0
+        )
+
+            cpu_len = (
+                cpu_entry[3]
+                if cpu_entry is not None
+                else 0
+            )
+            # Ignore stale or redundant updates
+            if new_len <= max(gpu_len, cpu_len):
+                return
+
+            if old is not None:
+                self._bytes -= self._nbytes(old)
+
+            self._ready.pop(uid, None)
+
+            # Keep the historical CPU backing copy
             self._gpu[uid] = (k, v)
+
             self._gpu.move_to_end(uid)
+
             self._bytes += self._nbytes((k, v))
-            # self._evict_gpu()
                 
     def plan(self, user_ids, uih_lens):
         self._tls.stalls = []
@@ -202,10 +315,11 @@ class KVCache():
                     self._gpu.move_to_end(u)
                     ents.append(e); cached.append(min(e[0].shape[1], n))
                 elif u in self._cpu:
-                    kc, vc, ev = self._cpu.pop(u)       # 先取走，別人看不到
-                    pend.append((idx, u, kc, vc, ev))
+                    kc, vc, ev, valid_len = self._cpu[u]
+                    cached_len = min(valid_len, n)
+                    pend.append((idx, u, kc, vc, ev, cached_len))
                     ents.append(None)                    # 佔位，launch 時填回
-                    cached.append(min(kc.shape[1], n))
+                    cached.append(cached_len)
                 else:
                     ents.append(None); cached.append(0)
             self._tls.hit_evs = hit_evs
@@ -224,45 +338,64 @@ class KVCache():
         with self._lock:
             # the entries that are already allocated and wait to be send
             tosend = []
-            for idx, u, kc, vc, ev in pend:
-                k = torch.empty(kc.shape, dtype=kc.dtype, device="cuda")
-                v = torch.empty(vc.shape, dtype=vc.dtype, device="cuda")
+            for idx, u, kc, vc, ev, valid_len in pend:
+                k = torch.empty((kc.shape[0], valid_len, kc.shape[2]), dtype=kc.dtype, device="cuda")
+                v = torch.empty((vc.shape[0], valid_len, vc.shape[2]), dtype=vc.dtype, device="cuda")
                 self._h2d.wait_event(ev)
                 tosend.append((idx, u, kc, vc, k, v))
             
-            self._h2d.wait_stream(cur)
+            if not hasattr(self._tls, "ready_event"):
+                self._tls.ready_event = torch.cuda.Event(
+                    enable_timing=False
+                )
+
+            self._tls.ready_event.record(cur)
+            self._h2d.wait_event(self._tls.ready_event)
     
             n_layers = tosend[0][2].shape[0]
+            if not hasattr(self._tls, "prefetch_events"):
+                self._tls.prefetch_events = [
+                    torch.cuda.Event(enable_timing=False)
+                    for _ in range(n_layers - 1)
+                ]
             layer_evs = []
             # meters = []
             with torch.cuda.stream(self._h2d):
                 for l in range(n_layers):
-                    # t0 = torch.cuda.Event(enable_timing=True)
-                    # t0.record(self._h2d)
                     torch.cuda.nvtx.range_push(f"promote.issue L{l}")
                     for _, _, kc, vc, k, v in tosend:
-                        k[l].copy_(kc[l], non_blocking=True) 
-                        v[l].copy_(vc[l], non_blocking=True)
+                        length = k.shape[1] # valid_len
+                        k[l].copy_(kc[l, :length], non_blocking=True) 
+                        v[l].copy_(vc[l, :length], non_blocking=True)
                     torch.cuda.nvtx.range_pop()
-                    ev_l = torch.cuda.Event()
+                    if l < n_layers - 1:
+                        ev_l = self._tls.prefetch_events[l]
+                    else:
+                        ev_l = torch.cuda.Event(enable_timing=False)
                     ev_l.record(self._h2d)
-                    layer_evs.append(ev_l)  # event of transferring each layer
-                    # meters.append((ev_l))
-            # self._tls.meters = meters
+                    layer_evs.append(ev_l)
             last = layer_evs[-1]
             self._tls.layer_evs = layer_evs
                 
             for idx, u, kc, vc, k, v in tosend:
                 k.record_stream(self._h2d); v.record_stream(self._h2d)
                 self._returning.append((last, kc, vc))
-                self._ready[u] = last                       # demote 要等整份搬完
                 self.promotions += 1
                 ents[idx] = (k, v)
+                cpu_entry = self._cpu.get(u)
                 old = self._gpu.get(u)
+                cpu_len = (
+                    cpu_entry[3]
+                    if cpu_entry is not None
+                    else 0
+                )
+                if cpu_len > k.shape[1]:
+                    continue
                 if old is None or old[0].shape[1] < k.shape[1]:
                     if old is not None:
                         self._bytes -= self._nbytes(old)
                     self._gpu[u] = (k, v)
+                    self._ready[u] = last
                     self._gpu.move_to_end(u)
                     self._bytes += self._nbytes((k, v))
     
@@ -316,9 +449,20 @@ class KVCache():
             return {
                 "gpu_entries": len(self._gpu), "gpu_GB": gpu_b / 2**30,
                 "cpu_entries": len(self._cpu), "cpu_GB": cpu_b / 2**30,
-                "total_entries": len(self._gpu) + len(self._cpu),
+                "total_entries": len(self._gpu.keys() | self._cpu.keys()),
                 "total_GB": (gpu_b + cpu_b) / 2**30,
                 "tracked_gpu_GB": self._bytes / 2**30,    # 應該和 gpu_GB 一致，不一致代表 _bytes 記帳有 bug
+                "full_demotions": self.full_demotions,
+                "delta_demotions": self.delta_demotions,
+                "clean_evictions": self.clean_evictions,
+
+                "actual_D2H_GB": self.d2h_bytes / 2**30,
+                "baseline_D2H_GB": self.full_d2h_bytes / 2**30,
+                "D2H_reduction_pct": (
+                    100 * (1 - self.d2h_bytes / self.full_d2h_bytes)
+                    if self.full_d2h_bytes > 0
+                    else 0.0
+                ),
             }
             
 class STU(HammerModule, abc.ABC):
@@ -768,18 +912,21 @@ class STUStack(STU):
         #  5888: 97, 6016: 146, 6144: 236, 6272: 309, 6400: 368, 6528: 457, 6656: 401,
         #  6784: 423, 6912: 411, 7040: 315, 7168: 277, 7296: 237, 7424: 165, 7552: 127,
         #  7680: 83, 7808: 51, 7936: 26, 8064: 17, 8192: 8, 8320: 2, 8448: 2, 8576: 1, 8704: 1}
-        LEN_HIST = {4864: 2, 4992: 10, 5120: 8, 5248: 6, 5376: 11, 5504: 23, 5632: 45, 5760: 82, 5888: 150,
-         6016: 206, 6144: 299, 6272: 363, 6400: 439, 6528: 532, 6656: 480, 6784: 533, 6912: 496,
-         7040: 404, 7168: 366, 7296: 321, 7424: 227, 7552: 158, 7680: 105, 7808: 70, 7936: 33, 
-         8064: 17, 8192: 15, 8320: 4, 8448: 2, 8576: 1}
+        # LEN_HIST = {4864: 2, 4992: 10, 5120: 8, 5248: 6, 5376: 11, 5504: 23, 5632: 45, 5760: 82, 5888: 150,
+        #  6016: 206, 6144: 299, 6272: 363, 6400: 439, 6528: 532, 6656: 480, 6784: 533, 6912: 496,
+        #  7040: 404, 7168: 366, 7296: 321, 7424: 227, 7552: 158, 7680: 105, 7808: 70, 7936: 33, 
+        #  8064: 17, 8192: 15, 8320: 4, 8448: 2, 8576: 1}
         # LEN_HIST = {4864: 2, 4992: 5, 5120: 7, 5248: 5, 5376: 9, 5504: 17, 5632: 35, 5760: 68, 5888: 135, 
         #     6016: 173, 6144: 272, 6272: 316, 6400: 381, 6528: 461, 6656: 419, 6784: 453, 6912: 429, 
         #     7040: 350, 7168: 321, 7296: 281, 7424: 194, 7552: 132, 7680: 84, 7808: 57, 7936: 29, 
         #     8064: 15, 8192: 11, 8320: 2, 8448: 2}
+        LEN_HIST = {4864: 2, 4992: 1, 5120: 1, 5248: 1, 5376: 3, 5504: 7, 5632: 12, 5760: 29, 5888: 27, 6016: 63, 6144: 56,
+         6272: 76, 6400: 73, 6528: 93, 6656: 73, 6784: 76, 6912: 53, 7040: 44, 7168: 32, 7296: 29, 7424: 13, 7552: 7,
+         7680: 5, 7808: 2, 8064: 2}
         esz = 2
-        hist_bytes = sum(c * 2 * 5 * L * 512 * esz for L, c in LEN_HIST.items())
+        hist_bytes = sum(c * 2 * 5 * self.kv_cache._get_capacity(L) * 512 * esz for L, c in LEN_HIST.items())
         print("hist_bytes:", hist_bytes)
-        scale = (35 * 2**30) / hist_bytes
+        scale = (60 * 2**30) / hist_bytes
         self.kv_cache.prewarm_hist(layers=5, dk=512, dtype=torch.bfloat16, hist=LEN_HIST, scale=scale)
 
     def forward(

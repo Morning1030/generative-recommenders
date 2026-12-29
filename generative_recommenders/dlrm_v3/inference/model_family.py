@@ -24,7 +24,7 @@ import nvtx
 import os
 import time
 import uuid
-from threading import Event
+import threading
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import torch
@@ -122,6 +122,26 @@ class HSTUModelFamily:
         """
         self.sparse.load(model_path=model_path)
         self.dense.load(model_path=model_path)
+        if (
+            isinstance(self.dense, ModelFamilyDenseSingleWorker)
+            and not self.sparse.quant
+            and "item_category_id" in self.sparse.table_config
+            and self.dense.model._hstu_transducer
+                ._input_preprocessor._additional_embedding_features
+                == ["item_category_id"]
+        ):
+            self.precompute_category_mlp()
+        if isinstance(self.dense, ModelFamilyDenseSingleWorker):
+            preprocessor = (
+                self.dense.model._hstu_transducer._input_preprocessor
+            )
+
+            if (
+                preprocessor._action_weights == [1, 2, 4, 8, 16]
+                and not preprocessor._action_encoder
+                    ._watchtime_to_action_thresholds_and_weights
+            ):
+                self.precompute_action_mlp()
 
     def predict(
         self, samples: Optional[Samples]
@@ -254,6 +274,89 @@ class HSTUModelFamily:
                 dt_dense,
             )
 
+    @torch.no_grad()
+    def precompute_category_mlp(self):
+        category_table = (self.sparse.module
+            ._hstu_model
+            ._embedding_collection
+            .embeddings["item_category_id"]
+            .weight
+        )
+        preprocessor = (
+            self.dense.model._hstu_transducer._input_preprocessor
+        )
+        # Copy to GPU once
+        category_table_gpu = category_table.to(
+            device=self.dense.device,
+            dtype=torch.bfloat16,
+        )
+
+        # Precompute MLP output
+        category_output_table = (
+            preprocessor._additional_embedding_mlp(
+                category_table_gpu
+            )
+        )
+
+        # Store on GPU
+        preprocessor.register_buffer(
+            "_category_output_table",
+            category_output_table,
+            persistent=False,
+        )
+    @torch.no_grad()
+    def precompute_action_mlp(self):
+
+        preprocessor = (
+            self.dense.model._hstu_transducer._input_preprocessor
+        )
+
+        action_encoder = preprocessor._action_encoder
+
+        # All possible action bitmasks
+        action_ids = torch.arange(
+            32,
+            dtype=torch.long,
+            device=self.dense.device,
+        )
+
+        # [32, 5]
+        exploded_actions = (
+            torch.bitwise_and(
+                action_ids.unsqueeze(-1),
+                action_encoder._combined_action_weights.unsqueeze(0),
+            ) > 0
+        )
+
+        # [32, 40]
+        action_embeddings = (
+            exploded_actions.unsqueeze(-1)
+            * action_encoder._action_embedding_table.unsqueeze(0)
+        ).flatten(1)
+
+        # Append candidate action embedding
+        action_embeddings = torch.cat(
+            [
+                action_embeddings,
+                action_encoder._target_action_embedding_table,
+            ],
+            dim=0,
+        )
+
+        # Precompute MLP output
+        action_output_table = (
+            preprocessor._action_embedding_mlp(
+                action_embeddings
+            )
+        )
+
+        # Store on GPU
+        preprocessor.register_buffer(
+            "_action_output_table",
+            action_output_table,
+            persistent=False,
+        )
+    
 
 def ec_patched_forward_wo_embedding_copy(
     ec_module: torchrec.EmbeddingCollection,
@@ -290,19 +393,52 @@ def ec_patched_forward_wo_embedding_copy(
     return feature_embeddings
 
 def trim_uih_kjt(kjt, drop, skip):
-    d = kjt.to_dict()
-    drop_t = torch.tensor(drop, dtype=torch.long)
-    vals_out, lens_out = [], []
-    for key in kjt.keys():
-        vals, lens = d[key].values(), d[key].lengths()
-        if key in skip:
-            vals_out.append(vals); lens_out.append(lens); continue
-        l = lens.long()
-        starts = torch.cumsum(l, 0) - l
-        pos = torch.arange(vals.numel()) - torch.repeat_interleave(starts, l)
-        keep = pos >= torch.repeat_interleave(drop_t, l)         # 每個 sample 丟掉前 drop 個
-        vals_out.append(vals[keep]); lens_out.append((l - drop_t).to(lens.dtype))
-    return KeyedJaggedTensor(keys=kjt.keys(), values=torch.cat(vals_out), lengths=torch.cat(lens_out))
+    # d = kjt.to_dict()
+    # drop_t = torch.tensor(drop, dtype=torch.long)
+    # vals_out, lens_out = [], []
+    # for key in kjt.keys():
+    #     vals, lens = d[key].values(), d[key].lengths()
+    #     if key in skip:
+    #         vals_out.append(vals); lens_out.append(lens); continue
+    #     l = lens.long()
+    #     starts = torch.cumsum(l, 0) - l
+    #     pos = torch.arange(vals.numel()) - torch.repeat_interleave(starts, l)
+    #     keep = pos >= torch.repeat_interleave(drop_t, l)         # 每個 sample 丟掉前 drop 個
+    #     vals_out.append(vals[keep]); lens_out.append((l - drop_t).to(lens.dtype))
+    B = len(drop)
+    lens = kjt.lengths().view(-1, B)
+
+    # All six UIH features share the same lengths
+    old_lengths = lens[1]
+    vals = kjt.values()
+    # Exclude user_id and dummy_query_time
+    x = vals[B:-B].view(6, -1)
+
+    end = 0
+    parts = []
+
+    for length, d in zip(old_lengths.tolist(), drop):
+        parts.append(
+            x[:, end + d : end + length]
+        )
+        end += length
+
+    trimmed_values = torch.cat(parts, dim=1)
+    values = torch.cat([
+        vals[:B],
+        trimmed_values.flatten(),
+        vals[-B:],
+    ])
+    new_lengths = lens.clone()
+    new_lengths[1:-1] -= torch.tensor(
+        drop,
+        dtype=lens.dtype,
+    )
+    return KeyedJaggedTensor(
+        keys=kjt.keys(),
+        values=values,
+        lengths=new_lengths.flatten(),
+    )
 
 class ModelFamilySparseDist:
     """
@@ -714,11 +850,36 @@ class ModelFamilyDenseSingleWorker:
         self.output_trace = output_trace
         self.device: torch.device = torch.device("cuda:0")
         torch.cuda.set_device(self.device)
+
+        self._d2h_tls = threading.local()
         # self.profiler: Optional[Profiler] = (
         #     Profiler(rank=0) if self.output_trace else None
         # )
         self.profiler = None
+    def _pin(
+        self,
+        name: str,
+        src: torch.Tensor
+    ) -> torch.Tensor:
+        buf = getattr(self._d2h_tls, name, None)
+        if buf is None or buf.numel() < src.numel() or buf.dtype != src.dtype:
+            buf = torch.empty(
+                src.numel(),
+                dtype=src.dtype,
+                device="cpu",
+                pin_memory=True
+            )
+            setattr(self._d2h_tls, name, buf)
+        # Reuse buffer for different batch sizes
+        dst = buf[:src.numel()].view(src.shape)
 
+        # Async D2H on current compute stream
+        dst.copy_(
+            src.detach(),
+            non_blocking=True,
+        )
+        return dst
+        
     def load(self, model_path: str) -> None:
         """
         Load dense model for single-GPU inference.
@@ -833,12 +994,6 @@ class ModelFamilyDenseSingleWorker:
                 )
             finally:
                 torch.cuda.nvtx.range_pop()
-            
-            torch.cuda.nvtx.range_push("demotion evict")
-            try:
-                self.model._hstu_transducer._stu_module.kv_cache.evict()
-            finally:
-                torch.cuda.nvtx.range_pop()
                 
             assert mt_target_preds is not None
             torch.cuda.nvtx.range_push("Wait GPU")
@@ -849,15 +1004,48 @@ class ModelFamilyDenseSingleWorker:
             self.model.finish_kv_cache()
             torch.cuda.nvtx.range_push("D2H Transfer")
             try:
-                mt_target_preds = mt_target_preds.detach().to(device="cpu")
-                if mt_target_labels is not None:
-                    mt_target_labels = mt_target_labels.detach().to(device="cpu")
-                if mt_target_weights is not None:
-                    mt_target_weights = mt_target_weights.detach().to(device="cpu")
-                dt_dense: float = time.time() - t0
-                return mt_target_preds, mt_target_labels, mt_target_weights, dt_dense
+                mt_target_preds = self._pin(
+                    "preds_buffer",
+                    mt_target_preds,
+                )
+
+                mt_target_labels = (
+                    self._pin(
+                        "labels_buffer",
+                        mt_target_labels,
+                    )
+                    if mt_target_labels is not None
+                    else None
+                )
+
+                mt_target_weights = (
+                    self._pin(
+                        "weights_buffer",
+                        mt_target_weights,
+                    )
+                    if mt_target_weights is not None
+                    else None
+                )
+                # mt_target_preds = mt_target_preds.detach().to(device="cpu")
+                # if mt_target_labels is not None:
+                #     mt_target_labels = mt_target_labels.detach().to(device="cpu")
+                # if mt_target_weights is not None:
+                #     mt_target_weights = mt_target_weights.detach().to(device="cpu")
             finally:
                 torch.cuda.nvtx.range_pop()
+            torch.cuda.nvtx.range_push("Wait Prediction D2H")
+            try:
+                torch.cuda.current_stream().synchronize()
+            finally:
+                torch.cuda.nvtx.range_pop()
+
+            torch.cuda.nvtx.range_push("demotion evict")
+            try:
+                self.model._hstu_transducer._stu_module.kv_cache.evict()
+            finally:
+                torch.cuda.nvtx.range_pop()
+            dt_dense: float = time.time() - t0
+            return mt_target_preds, mt_target_labels, mt_target_weights, dt_dense
     def get_kv_cache(self):
         return self.model._hstu_transducer._stu_module.kv_cache
 

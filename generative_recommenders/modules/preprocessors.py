@@ -228,21 +228,43 @@ class ContextualPreprocessor(InputPreprocessor):
     ]:
         # print(f'before preprocess seq_embeddings:{seq_embeddings.shape}')
         output_seq_embeddings = self._content_embedding_mlp(seq_embeddings)
-        if len(self._additional_embedding_features) > 0:
+        category_output_table = getattr(self, "_category_output_table", None)
+        action_output_table = getattr(self, "_action_output_table", None)
+        if (
+            not self.training
+            and category_output_table is not None
+            and "uih_category_ids" in seq_payloads
+            and "candidate_category_ids" in seq_payloads
+        ):
+            category_ids = concat_2D_jagged(
+                max_seq_len=max_uih_len + max_targets,
+                values_left=seq_payloads[
+                    "uih_category_ids"
+                ].unsqueeze(-1),
+                values_right=seq_payloads[
+                    "candidate_category_ids"
+                ].unsqueeze(-1),
+                max_len_left=max_uih_len,
+                max_len_right=max_targets,
+                offsets_left=seq_payloads["uih_offsets"],
+                offsets_right=seq_payloads["candidate_offsets"],
+                kernel=self.hammer_kernel(),
+            ).squeeze(-1)
+            output_seq_embeddings = (
+                output_seq_embeddings
+                + torch.nn.functional.embedding(category_ids, category_output_table)
+            )
+        elif len(self._additional_embedding_features) > 0:
             if len(self._additional_embedding_features) == 1:
                 additional_embeddings = seq_payloads[
                     self._additional_embedding_features[0]
                 ]
             else:
                 additional_embeddings = torch.cat(
-                    [
-                        seq_payloads[feature]
-                        for feature in self._additional_embedding_features
-                    ],
+                    [seq_payloads[feature] for feature in self._additional_embedding_features],
                     dim=1,
                 )
-            output_seq_embeddings = (
-                output_seq_embeddings
+            output_seq_embeddings = (output_seq_embeddings
                 + self._additional_embedding_mlp(additional_embeddings)
             )
         max_seq_len = max_uih_len + max_targets
@@ -250,6 +272,34 @@ class ContextualPreprocessor(InputPreprocessor):
         seq_offsets = torch.ops.fbgemm.asynchronous_complete_cumsum(seq_lengths)
         uih_offsets = seq_offsets - target_offsets
         if self._action_weights is not None:
+            if not self.training and action_output_table is not None:
+            # UIH action IDs: [total_uih_len]
+                uih_ids = seq_payloads[self._action_feature_name]
+                # Candidate action ID = 32
+                target_ids = uih_ids.new_full(
+                    (total_targets, 1),
+                    32,
+                )
+
+            # Merge UIH and candidate action IDs
+            ids = concat_2D_jagged(
+                max_seq_len=max_seq_len,
+                values_left=uih_ids.unsqueeze(-1),
+                values_right=target_ids,
+                max_len_left=max_uih_len,
+                max_len_right=max_targets,
+                offsets_left=uih_offsets,
+                offsets_right=target_offsets,
+                kernel=self.hammer_kernel(),
+            ).squeeze(-1)
+
+            # Precomputed Action MLP lookup
+            output_seq_embeddings = (
+                output_seq_embeddings
+                + torch.nn.functional.embedding(ids, action_output_table)
+            )
+
+        elif self._action_weights is not None:
             action_embeddings = self._action_encoder(
                 max_uih_len=max_uih_len,
                 max_targets=max_targets,
@@ -258,8 +308,9 @@ class ContextualPreprocessor(InputPreprocessor):
                 seq_embeddings=seq_embeddings,
                 seq_payloads=seq_payloads,
             )
-            output_seq_embeddings = output_seq_embeddings + self._action_embedding_mlp(
-                action_embeddings
+            output_seq_embeddings = (
+                output_seq_embeddings
+                + self._action_embedding_mlp(action_embeddings)
             )
 
         output_max_seq_len = max_seq_len

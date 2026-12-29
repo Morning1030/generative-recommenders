@@ -8,10 +8,10 @@ ncu \
   --target-processes all \
   -f \
   --set basic \
-  --replay-mode application \
+  --replay-mode kernel \
   --profile-from-start off \
-  --launch-skip 1500 \
-  --launch-count 100 \
+  --launch-skip 1000 \
+  --launch-count 5 \
   --kernel-name "_hstu_attn_fwd" \
   -o profile/result_261211/dataset_percentage_0.015/dlrmv3_prefetch_hstu_attn_fwd \
   taskset -c 0-15 \

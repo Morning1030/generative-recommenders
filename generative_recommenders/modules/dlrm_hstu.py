@@ -535,6 +535,13 @@ class DlrmHSTU(HammerModule):
         payload_features["candidate_offsets"] = (
             torch.ops.fbgemm.asynchronous_complete_cumsum(num_candidates)
         )
+        payload_features["uih_category_ids"] = (
+            uih_features["item_category_id"].values()
+        )
+
+        payload_features["candidate_category_ids"] = (
+            candidates_features["item_candidate_category_id"].values()
+        )
 
         seq_embeddings = {
             k: SequenceEmbedding(
