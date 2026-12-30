@@ -493,14 +493,20 @@ class HSTUTransducer(HammerModule):
         delta_x = torch.cat([x[s:] for x, s in zip(xs, skip)])
         delta_timestamps = torch.cat([t[s:] for t, s in zip(ts, skip)])
 
-        off_dt, dev = seq_offsets.dtype, seq_offsets.device
-        def _t(lst, dt):
-            return torch.tensor(lst, dtype=dt).pin_memory().to(dev, non_blocking=True)
-        prime_offsets = _t([0] + list(itertools.accumulate(cached_lens)), off_dt)
-        delta_offsets = _t([0] + list(itertools.accumulate(delta_lens)), off_dt)
-        kv_caching_lengths = _t(uih_lens, seq_lengths.dtype)                  # 完整的 contextual + UIH 長度
-        max_full_len, max_delta_len = max(full_lens), max(delta_lens)
+        if "prime_offsets_gpu" in kv_plan:
+            prime_offsets = kv_plan["prime_offsets_gpu"].to(dtype=seq_offsets.dtype)
+            delta_offsets = kv_plan["delta_offsets_gpu"].to(dtype=seq_offsets.dtype)
+            kv_caching_lengths = kv_plan["kv_caching_lengths_gpu"].to(dtype=seq_lengths.dtype)
+
+        else:
+            off_dt, dev = seq_offsets.dtype, seq_offsets.device
+            def _t(lst, dt):
+                return torch.tensor(lst, dtype=dt).pin_memory().to(dev, non_blocking=True)
+            prime_offsets = _t([0] + list(itertools.accumulate(cached_lens)), off_dt)
+            delta_offsets = _t([0] + list(itertools.accumulate(delta_lens)), off_dt)
+            kv_caching_lengths = _t(uih_lens, seq_lengths.dtype)  # 完整的 contextual + UIH 長度
         
+        max_full_len, max_delta_len = max(full_lens), max(delta_lens)
         # print("\n========== Batch Debug ==========")
         # print(f'seq_lengths={seq_lengths}')
         # print(f'seq_offsets={seq_offsets}')

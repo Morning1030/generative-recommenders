@@ -19,6 +19,7 @@ model_family for dlrm_v3.
 
 import copy
 import functools
+import itertools
 import logging
 import nvtx
 import os
@@ -850,17 +851,143 @@ class ModelFamilyDenseSingleWorker:
         self.output_trace = output_trace
         self.device: torch.device = torch.device("cuda:0")
         torch.cuda.set_device(self.device)
-
+        self._h2d_tls = threading.local()
         self._d2h_tls = threading.local()
         # self.profiler: Optional[Profiler] = (
         #     Profiler(rank=0) if self.output_trace else None
         # )
         self.profiler = None
+    def _dense_h2d(
+        self,
+        seq_embeddings,
+        payload_features,
+        uih_seq_lengths,
+        num_candidates,
+        device,
+        kv_plan=None,
+        num_candidates_cpu=None
+    ):
+        # dense H2D (embedding)
+        kv = self.get_kv_cache()
+        # Fallback to original implementation
+        if kv is None or not kv._offload:
+            return move_sparse_output_to_device(
+                seq_embeddings,
+                payload_features,
+                uih_seq_lengths,
+                num_candidates,
+                device,
+            )
+
+        cur = torch.cuda.current_stream(device) # compute stream
+        tls = self._h2d_tls
+        
+        # 1. Initialize per-worker buffers and event
+        if not hasattr(tls, "buffers"):
+            tls.buffers = {}
+            tls.ready = torch.cuda.Event(enable_timing=False)
+            
+        elif not tls.ready.query():
+            # Prevent overwriting an in-flight H2D source
+            tls.ready.synchronize()
+            
+        # 2. Collect CPU tensors
+        src = {
+            "num": num_candidates,
+            "uih": uih_seq_lengths,
+        }
+
+        for k, v in seq_embeddings.items():
+            src["emb", k] = v.embedding
+            src["len", k] = v.lengths
+
+        for k, v in payload_features.items():
+            src["payload", k] = v
+        # 2.1 Prepare KV metadata before H2D
+        if (kv_plan is not None and num_candidates_cpu is not None and any(kv_plan["cached_lens"])):
+            with torch.cuda.nvtx.range("Prepare KV Metadata"):
+
+                cached_lens = kv_plan["cached_lens"]
+                uih_lens = kv_plan["uih_lens"]
+                full_lens = [u + n for u, n in zip(uih_lens, num_candidates_cpu,)]
+                delta_lens = [f - c for f, c in zip(full_lens, cached_lens,)]
+                prime_offsets = [0, *itertools.accumulate(cached_lens),]
+                delta_offsets = [0, *itertools.accumulate(delta_lens),]
+
+                # Pack three tensors into one CPU tensor
+                src["kv_metadata"] = torch.tensor(
+                    prime_offsets
+                    + delta_offsets
+                    + uih_lens,
+                    dtype=torch.int64,
+                    device="cpu",
+                )
+        # 3. CPU pageable → CPU pinned
+        pinned = {}
+
+        with torch.cuda.nvtx.range("Dense H2D Staging"):
+            for key, x in src.items():
+                buf = tls.buffers.get(key)
+                if (buf is None or buf.dtype != x.dtype or buf.numel() < x.numel()):
+                    buf = torch.empty(
+                        x.numel(),
+                        dtype=x.dtype,
+                        device="cpu",
+                        pin_memory=True,
+                    )
+                    tls.buffers[key] = buf
+                dst = buf[:x.numel()].view(x.shape)
+                dst.copy_(x.detach())
+                pinned[key] = dst
+
+        # 4. Async H2D on compute stream
+        with torch.cuda.nvtx.range("Dense H2D Issue"):
+            gpu = {
+                k: v.to(
+                    device,
+                    non_blocking=True,
+                )
+                for k, v in pinned.items()
+            }
+            tls.ready.record(cur)
+        # 4.1 Unpack KV metadata on GPU
+        if "kv_metadata" in gpu:
+            B = len(kv_plan["cached_lens"])
+            (
+                kv_plan["prime_offsets_gpu"],
+                kv_plan["delta_offsets_gpu"],
+                kv_plan["kv_caching_lengths_gpu"],
+            ) = torch.split(gpu["kv_metadata"],[B + 1, B + 1, B],)
+        
+        # 5. BF16 conversion on compute stream
+        with torch.cuda.nvtx.range("Dense BF16 Cast"):
+            embeddings = {
+                k: SequenceEmbedding(
+                    lengths=gpu["len", k],
+                    embedding=gpu["emb", k].to(
+                        torch.bfloat16
+                    ),
+                )
+                for k in seq_embeddings
+            }
+        payload = {
+            k: gpu["payload", k]
+            for k in payload_features
+        }
+        return (
+            embeddings,
+            payload,
+            gpu["uih"],
+            gpu["num"],
+        )    
     def _pin(
         self,
         name: str,
         src: torch.Tensor
     ) -> torch.Tensor:
+        # this function alloc cpu host for its pinned memory buffer, where
+        # D2H transfer(prediction result) will use this
+        # KV Cache will not use the pinned memory buffer heres
         buf = getattr(self._d2h_tls, name, None)
         if buf is None or buf.numel() < src.numel() or buf.dtype != src.dtype:
             buf = torch.empty(
@@ -952,12 +1079,14 @@ class ModelFamilyDenseSingleWorker:
             torch.cuda.nvtx.range_push("dense H2D")
             try:
                 seq_embeddings, payload_features, uih_seq_lengths, num_candidates = (
-                    move_sparse_output_to_device(
+                    self._dense_h2d(
                         seq_embeddings=seq_embeddings,
                         payload_features=payload_features,
                         uih_seq_lengths=uih_seq_lengths,
                         num_candidates=num_candidates,
                         device=self.device,
+                        kv_plan=kv_plan,
+                        num_candidates_cpu=num_candidates_cpu
                     )
                 )
             finally:
